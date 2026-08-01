@@ -38,7 +38,11 @@
     <div class="nav-status">
       <span class="status-dot" id="server-dot"></span>
       <span class="status-label" id="server-label">Connected</span>
-      <img src="/static/images/i4c_logo.webp" alt="I4C Logo" class="nav-logo-right" title="I4C (Indian Cyber Crime Coordination Centre)" />
+      <div class="nav-logos-container">
+        <img src="/static/images/emblem.png" alt="National Emblem" class="nav-logo-emblem" title="National Emblem of India" />
+        <div class="nav-logo-divider"></div>
+        <img src="/static/images/i4c_logo.webp" alt="I4C Logo" class="nav-logo-i4c" title="I4C (Indian Cyber Crime Coordination Centre)" />
+      </div>
     </div>
   </nav>
 
@@ -113,6 +117,26 @@
         <div class="map-container" id="india-map-container">
           {% include 'india.svg' %}
           <div id="map-tooltip" class="map-tooltip"></div>
+        </div>
+        <!-- State Domains Panel -->
+        <div class="state-domains-panel" id="state-domains-panel" style="display:none">
+          <div class="panel-header">
+            <h3 id="panel-state-name">State Name</h3>
+            <span class="panel-capital" id="panel-state-capital">Capital</span>
+          </div>
+          <div class="panel-search">
+            <input type="text" id="panel-domain-search" placeholder="Search domains..." onkeyup="filterStateDomains()" />
+          </div>
+          <div class="panel-body">
+            <div class="domain-group" id="primary-domains-group">
+              <h4>Primary</h4>
+              <div id="primary-domains-list" class="domains-list"></div>
+            </div>
+            <div class="domain-group" id="secondary-domains-group">
+              <h4>Secondary</h4>
+              <div id="secondary-domains-list" class="domains-list"></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -582,6 +606,7 @@
   <!-- ── TOAST NOTIFICATIONS ── -->
   <div class="toast-container" id="toast-container"></div>
 
+  <script src="/static/js/state_domains.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>

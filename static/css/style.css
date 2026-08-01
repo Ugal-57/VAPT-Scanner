@@ -102,18 +102,30 @@ body {
   0%,100% { opacity:1; }
   50% { opacity:0.4; }
 }
-.nav-logo-right {
+.nav-logos-container {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   height: 50px;
   margin-left: 14px;
   border-radius: 6px;
   background-color: #ffffff;
-  padding: 4px 8px;
+  padding: 4px 12px;
   box-shadow: 0 0 10px rgba(255, 255, 255, 0.1);
   transition: all 0.3s ease;
 }
-.nav-logo-right:hover {
+.nav-logos-container:hover {
   box-shadow: 0 0 12px rgba(255, 255, 255, 0.3);
   transform: translateY(-1px);
+}
+.nav-logo-emblem, .nav-logo-i4c {
+  height: 100%;
+  object-fit: contain;
+}
+.nav-logo-divider {
+  width: 1px;
+  height: 80%;
+  background-color: #94a3b8;
 }
 
 /* ── MAIN LAYOUT ── */
@@ -599,3 +611,79 @@ body {
 }
 .auth-checkbox-row input[type="checkbox"] { margin-top: 0.15rem; accent-color: var(--red); }
 .btn-gitdump-send { color: var(--red) !important; }
+
+/* ── STATE DOMAINS PANEL ── */
+.map-card {
+  align-items: stretch;
+  gap: 2rem;
+}
+.map-container {
+  flex: 1 1 50%;
+  max-width: 450px;
+}
+.state-domains-panel {
+  flex: 1 1 40%;
+  max-width: 400px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+  animation: slideInRight 0.3s ease;
+}
+@keyframes slideInRight {
+  from { opacity: 0; transform: translateX(20px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.panel-header {
+  padding: 1.2rem 1.5rem;
+  border-bottom: 1px solid var(--border);
+  background: rgba(0,255,140,0.05);
+}
+.panel-header h3 {
+  margin: 0; font-size: 1.2rem; font-weight: 500; color: var(--green);
+}
+.panel-capital {
+  font-family: var(--mono); font-size: 0.75rem; color: var(--text-muted);
+}
+.panel-search {
+  padding: 1rem 1.5rem 0.5rem 1.5rem;
+}
+.panel-search input {
+  width: 100%;
+}
+.panel-body {
+  padding: 0.5rem 1.5rem 1.5rem 1.5rem;
+  overflow-y: auto;
+  flex: 1;
+}
+.domain-group { margin-top: 1rem; }
+.domain-group h4 {
+  font-family: var(--mono); font-size: 0.7rem; color: var(--text-dim);
+  text-transform: uppercase; letter-spacing: 0.1em; margin: 0 0 0.8rem 0;
+}
+.domains-list {
+  display: flex; flex-direction: column; gap: 0.6rem;
+}
+.domain-chip {
+  display: flex; justify-content: space-between; align-items: center;
+  background: rgba(255,255,255,0.03); border: 1px solid var(--border);
+  border-radius: 8px; padding: 0.6rem 0.8rem;
+  transition: all 0.2s ease;
+  cursor: pointer;
+}
+.domain-chip:hover {
+  background: rgba(0,255,140,0.08); border-color: rgba(0,255,140,0.4);
+}
+.domain-chip-name {
+  font-family: var(--mono); font-size: 0.8rem; color: var(--text);
+}
+.domain-chip-actions button {
+  background: none; border: none; font-size: 0.8rem; color: var(--text-muted);
+  cursor: pointer; padding: 0.3rem 0.5rem; border-radius: 4px;
+}
+.domain-chip-actions button:hover {
+  color: var(--green); background: rgba(0,255,140,0.1);
+}

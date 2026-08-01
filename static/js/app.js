@@ -82,9 +82,9 @@ function removeCursor(termId) {
 }
 
 // ─── Elapsed Timer ────────────────────────────────────────
-function startElapsed(timerKey, statId) {
+function startElapsed(timerKey, statId, startTimeStr) {
   if (state[timerKey]) clearInterval(state[timerKey]);
-  const start = Date.now();
+  const start = startTimeStr ? new Date(startTimeStr).getTime() : Date.now();
   state[timerKey] = setInterval(() => {
     const s = Math.floor((Date.now() - start) / 1000);
     const el = document.getElementById(statId);
@@ -508,7 +508,7 @@ function refreshHistory() {
                       : '';
 
         const onclickAttr = canLoad ? `onclick="loadHistoryItem('${s.id}','${s.type}')"` 
-                          : canJump ? `onclick="jumpToRunning('${s.type}')"`
+                          : canJump ? `onclick="jumpToRunning('${s.id}', '${s.type}', '${s.created_at}')"`
                           : '';
 
         return `<div class="history-item${isClickable ? ' history-item--clickable' : ''}" ${onclickAttr}>
@@ -527,18 +527,65 @@ function refreshHistory() {
 }
 
 // ─── Jump to a currently-running scan ────────────────────
-function jumpToRunning(type) {
+window.jumpToRunning = function(jobId, type, createdAt) {
   if (type === 'subdomain') {
     switchTab('subdomain');
     document.getElementById('sub-terminal-card').style.display = 'block';
+    document.getElementById('sub-stats-row').style.display = 'grid';
+    document.getElementById('sub-badge').textContent = 'RUNNING';
+    document.getElementById('sub-badge').className = 'module-badge module-badge--running';
+    document.getElementById('start-sub-btn').disabled = true;
+    document.getElementById('stop-sub-btn').style.display = 'flex';
+    if (!state.subdomainJob || state.subdomainJob.id !== jobId) {
+      document.getElementById('sub-terminal').innerHTML = '';
+      state.subdomainJob = { id: jobId, status: 'running' };
+      startElapsed('subElapsedTimer', 'stat-elapsed', createdAt);
+      streamJob(jobId, 'subdomain');
+    }
   } else if (type === 'dirscan') {
     switchTab('dirscan');
     switchDirSubTab('sensitive');
     document.getElementById('dir-terminal-card').style.display = 'block';
+    document.getElementById('dir-stats-row').style.display = 'grid';
+    document.getElementById('dir-badge').textContent = 'RUNNING';
+    document.getElementById('dir-badge').className = 'module-badge module-badge--running module-badge--orange';
+    document.getElementById('start-dir-btn').disabled = true;
+    document.getElementById('stop-dir-btn').style.display = 'flex';
+    if (!state.dirJob || state.dirJob.id !== jobId) {
+      document.getElementById('dir-terminal').innerHTML = '';
+      state.dirJob = { id: jobId, status: 'running' };
+      startElapsed('dirElapsedTimer', 'dir-stat-elapsed', createdAt);
+      streamJob(jobId, 'dirscan');
+    }
   } else if (type === 'commondir') {
     switchTab('dirscan');
     switchDirSubTab('common');
     document.getElementById('common-terminal-card').style.display = 'block';
+    document.getElementById('common-stats-row').style.display = 'grid';
+    document.getElementById('dir-badge').textContent = 'RUNNING';
+    document.getElementById('dir-badge').className = 'module-badge module-badge--running module-badge--orange';
+    document.getElementById('start-common-btn').disabled = true;
+    document.getElementById('stop-common-btn').style.display = 'flex';
+    if (!state.commonJob || state.commonJob.id !== jobId) {
+      document.getElementById('common-terminal').innerHTML = '';
+      state.commonJob = { id: jobId, status: 'running' };
+      startElapsed('commonElapsedTimer', 'common-stat-elapsed', createdAt);
+      streamCommonJob(jobId);
+    }
+  } else if (type === 'gitdump') {
+    switchTab('gitdump');
+    document.getElementById('gitdump-terminal-card').style.display = 'block';
+    document.getElementById('gitdump-stats-row').style.display = 'grid';
+    document.getElementById('gitdump-badge').textContent = 'RUNNING';
+    document.getElementById('gitdump-badge').className = 'module-badge module-badge--running';
+    document.getElementById('start-gitdump-btn').disabled = true;
+    document.getElementById('stop-gitdump-btn').style.display = 'flex';
+    if (!state.gitdumpJob || state.gitdumpJob.id !== jobId) {
+      document.getElementById('gitdump-terminal').innerHTML = '';
+      state.gitdumpJob = { id: jobId, status: 'running' };
+      startElapsed('gitdumpElapsedTimer', 'gitdump-stat-elapsed', createdAt);
+      streamGitDumpJob(jobId);
+    }
   }
   document.getElementById('history-panel').classList.remove('open');
 }
@@ -568,11 +615,14 @@ function loadHistoryItem(jobId, type) {
         const labelEl = document.getElementById('dir-domain-label');
         if (labelEl && result.domain) labelEl.value = result.domain;
 
-        // Show stats
+        let elapsedSub = '—';
+        if (job.created_at && job.finished_at) {
+          elapsedSub = Math.floor((new Date(job.finished_at) - new Date(job.created_at)) / 1000) + 's';
+        }
         document.getElementById('sub-stats-row').style.display = 'grid';
         document.getElementById('stat-total').textContent = result.total_subdomains || 0;
         document.getElementById('stat-alive').textContent = result.alive_count || 0;
-        document.getElementById('stat-elapsed').textContent = '—';
+        document.getElementById('stat-elapsed').textContent = elapsedSub;
 
         // Update badge
         document.getElementById('sub-badge').textContent = 'DONE';
@@ -605,11 +655,15 @@ function loadHistoryItem(jobId, type) {
         const findings = result.findings || [];
         state.dirResults = { findings, _outputFile: result.output_file };
 
+        let elapsedDir = '—';
+        if (job.created_at && job.finished_at) {
+          elapsedDir = Math.floor((new Date(job.finished_at) - new Date(job.created_at)) / 1000) + 's';
+        }
         // Show stats
         document.getElementById('dir-stats-row').style.display = 'grid';
         document.getElementById('dir-stat-found').textContent = result.total_findings || 0;
-        document.getElementById('dir-stat-scanned').textContent = '—';
-        document.getElementById('dir-stat-elapsed').textContent = '—';
+        document.getElementById('dir-stat-scanned').textContent = result.hosts_audited || '—';
+        document.getElementById('dir-stat-elapsed').textContent = elapsedDir;
 
         // Update badge
         document.getElementById('dir-badge').textContent = 'DONE';
@@ -897,7 +951,94 @@ window.loadHistoryItem = function(jobId, type) {
     .catch(e => toast('Failed: ' + e.message, true));
 };
 
-// ─── Map Interaction ──────────────────────────────────────
+// ─── Map Interaction & State Domains Panel ─────────────────
+let currentStateDomains = null;
+
+window.renderDomainList = function(domains, containerId, query = '') {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.innerHTML = '';
+  
+  let matchCount = 0;
+  domains.forEach(d => {
+    if (query && !d.toLowerCase().includes(query.toLowerCase())) return;
+    matchCount++;
+    const div = document.createElement('div');
+    div.className = 'domain-chip';
+    div.innerHTML = `
+      <span class="domain-chip-name" onclick="fillTargetDomain('${d}')">${d}</span>
+      <div class="domain-chip-actions">
+        <button class="copy-btn" onclick="copyToClipboard('${d}', this)" title="Copy">📋 Copy</button>
+      </div>
+    `;
+    container.appendChild(div);
+  });
+  
+  if (matchCount === 0) {
+    container.innerHTML = '<span style="color:var(--text-muted);font-size:0.8rem;padding:0.5rem">No matching domains found.</span>';
+  }
+}
+
+window.filterStateDomains = function() {
+  const query = document.getElementById('panel-domain-search').value;
+  if (!currentStateDomains) return;
+  if (currentStateDomains.primary) renderDomainList(currentStateDomains.primary, 'primary-domains-list', query);
+  if (currentStateDomains.secondary) renderDomainList(currentStateDomains.secondary, 'secondary-domains-list', query);
+}
+
+window.fillTargetDomain = function(domain) {
+  const input = document.getElementById('domain-input');
+  if (input) {
+    input.value = domain;
+    input.style.transition = 'background 0.2s ease, box-shadow 0.2s ease';
+    input.style.backgroundColor = 'rgba(0, 255, 140, 0.2)';
+    input.style.boxShadow = '0 0 10px rgba(0, 255, 140, 0.5)';
+    setTimeout(() => {
+      input.style.backgroundColor = '';
+      input.style.boxShadow = '';
+    }, 400);
+  }
+}
+
+window.copyToClipboard = function(text, btn) {
+  navigator.clipboard.writeText(text).then(() => {
+    const orig = btn.innerHTML;
+    btn.innerHTML = '✔ Copied';
+    setTimeout(() => btn.innerHTML = orig, 1500);
+  });
+}
+
+function openStatePanel(stateName) {
+  const data = window.STATE_DOMAINS && window.STATE_DOMAINS[stateName];
+  if (!data) {
+    toast(`No domains configured for ${stateName}`, false);
+    return;
+  }
+  
+  document.getElementById('panel-state-name').textContent = stateName;
+  document.getElementById('panel-state-capital').textContent = 'Capital: ' + data.capital;
+  
+  currentStateDomains = data;
+  document.getElementById('panel-domain-search').value = '';
+  
+  const secGroup = document.getElementById('secondary-domains-group');
+  if (data.secondary && data.secondary.length > 0) {
+    secGroup.style.display = 'block';
+  } else {
+    secGroup.style.display = 'none';
+  }
+  
+  filterStateDomains();
+  
+  const panel = document.getElementById('state-domains-panel');
+  panel.style.display = 'flex';
+  
+  // Re-trigger animation
+  panel.style.animation = 'none';
+  panel.offsetHeight; 
+  panel.style.animation = 'slideInRight 0.3s ease';
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   const mapTooltip = document.getElementById('map-tooltip');
   const indiaMapContainer = document.getElementById('india-map-container');
@@ -916,6 +1057,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         path.addEventListener('mouseleave', () => {
           mapTooltip.style.opacity = '0';
+        });
+        path.addEventListener('click', (e) => {
+          let stateName = path.getAttribute('aria-label') || path.getAttribute('title') || path.getAttribute('id');
+          if (stateName) {
+            stateName = stateName.replace('IN-', '').replace(/-/g, ' ');
+            openStatePanel(stateName);
+          }
         });
       });
     };
@@ -1292,7 +1440,7 @@ window.refreshHistory = function() {
                       : '';
 
         const onclickAttr = canLoad ? `onclick="loadHistoryItem('${s.id}','${s.type}')"`
-                          : canJump ? `onclick="jumpToRunning('${s.type}')"`
+                          : canJump ? `onclick="jumpToRunning('${s.id}', '${s.type}', '${s.created_at}')"`
                           : '';
 
         const typeLabel = s.type === 'subdomain' ? '◈ SUBDOMAIN'
@@ -1314,11 +1462,3 @@ window.refreshHistory = function() {
     .catch(() => {});
 };
 
-// ─── Patch: jumpToRunning to support gitdump ───────────────
-const _origJumpToRunning = jumpToRunning;
-window.jumpToRunning = function(type) {
-  if (type !== 'gitdump') { _origJumpToRunning(type); return; }
-  switchTab('gitdump');
-  document.getElementById('gitdump-terminal-card').style.display = 'block';
-  document.getElementById('history-panel').classList.remove('open');
-};

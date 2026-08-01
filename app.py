@@ -174,12 +174,18 @@ def run_dirscan_script(job_id, alive_file, domain):
                 lines = [l.strip() for l in f if l.strip()]
                 findings = list(dict.fromkeys(lines))
 
+        hosts_audited = 0
+        if os.path.exists(alive_file):
+            with open(alive_file) as f:
+                hosts_audited = len(set(line.strip() for line in f if line.strip()))
+
         result = {
             "domain": domain,
             "scan_dir": scan_dir,
             "output_file": output_file,
             "findings": findings,
             "total_findings": len(findings),
+            "hosts_audited": hosts_audited,
         }
 
         if process.returncode == 0:

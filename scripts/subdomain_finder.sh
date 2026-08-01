@@ -56,8 +56,12 @@ fi
 
 # 5. GitHub Search
 if command -v github-subdomains &> /dev/null; then
-    echo "[*] Running GitHub Subdomains search..."
-    github-subdomains -d "$DOMAIN" -silent > "$OUTPUT_DIR/github.txt"
+    if [ -n "$GITHUB_TOKEN" ]; then
+        echo "[*] Running GitHub Subdomains search..."
+        github-subdomains -d "$DOMAIN" -t "$GITHUB_TOKEN" -raw > "$OUTPUT_DIR/github.txt"
+    else
+        echo "[!] github-subdomains found, but GITHUB_TOKEN variable is empty. Skipping."
+    fi
 else
     echo "[!] github-subdomains tool not found. Skipping."
 fi
@@ -72,7 +76,8 @@ curl -s "https://jldc.me/anubis/subdomains/$DOMAIN" | jq -r '.[]' 2>/dev/null | 
 # Steps 2 & 3: Merge Results and Remove Duplicates
 # -------------------------------------------------------------------
 echo "[*] Merging results and removing duplicates..."
-cat "$OUTPUT_DIR"/*.txt 2>/dev/null | sort -u > "$OUTPUT_DIR/all_subdomains.txt"
+cat "$OUTPUT_DIR"/*.txt 2>/dev/null | sed 's#^https\?://##' | sort -u > "$OUTPUT_DIR/all_subdomains_tmp.txt"
+mv "$OUTPUT_DIR/all_subdomains_tmp.txt" "$OUTPUT_DIR/all_subdomains.txt"
 
 TOTAL_FOUND=$(wc -l < "$OUTPUT_DIR/all_subdomains.txt")
 echo "[+] Total unique subdomains found: $TOTAL_FOUND"
@@ -86,6 +91,8 @@ if [ -f "$HOME/go/bin/httpx" ]; then
     cat "$OUTPUT_DIR/all_subdomains.txt" | "$HOME/go/bin/httpx" -silent -o "$OUTPUT_DIR/alive_subdomains.txt"
     
     if [ -s "$OUTPUT_DIR/alive_subdomains.txt" ]; then
+        "$(dirname "$0")/dedup.py" < "$OUTPUT_DIR/alive_subdomains.txt" > "$OUTPUT_DIR/alive_subdomains_tmp.txt"
+        mv "$OUTPUT_DIR/alive_subdomains_tmp.txt" "$OUTPUT_DIR/alive_subdomains.txt"
         ALIVE_COUNT=$(wc -l < "$OUTPUT_DIR/alive_subdomains.txt")
         echo "[+] Done! $ALIVE_COUNT alive domains found."
         echo "[+] Final results saved to: $OUTPUT_DIR/alive_subdomains.txt"
@@ -94,6 +101,7 @@ if [ -f "$HOME/go/bin/httpx" ]; then
     fi
 else
     echo "[!] ProjectDiscovery httpx binary not found at ~/go/bin/httpx. Using native fallback loop..."
+    rm -f "$OUTPUT_DIR/alive_subdomains.txt"
     while read -r sub; do
         if curl -s -o /dev/null --connect-timeout 2 -w "%{http_code}" "http://$sub" | grep -E "^(200|301|302|403|404)" > /dev/null; then
             echo "http://$sub" >> "$OUTPUT_DIR/alive_subdomains.txt"
@@ -101,6 +109,8 @@ else
     done < "$OUTPUT_DIR/all_subdomains.txt"
     
     if [ -f "$OUTPUT_DIR/alive_subdomains.txt" ]; then
+        "$(dirname "$0")/dedup.py" < "$OUTPUT_DIR/alive_subdomains.txt" > "$OUTPUT_DIR/alive_subdomains_tmp.txt"
+        mv "$OUTPUT_DIR/alive_subdomains_tmp.txt" "$OUTPUT_DIR/alive_subdomains.txt"
         ALIVE_COUNT=$(wc -l < "$OUTPUT_DIR/alive_subdomains.txt")
         echo "[+] Done! $ALIVE_COUNT alive domains found via fallback loop."
     else

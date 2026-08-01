@@ -9,6 +9,11 @@ if [ ! -d "venv" ]; then
     ./venv/bin/pip install -r requirements.txt
 fi
 
+if [ -f ".env" ]; then
+    echo "[*] Loading environment variables from .env file..."
+    export $(grep -v '^#' .env | xargs)
+fi
+
 echo "[*] Starting VAPT Scanner Web App..."
 echo "[*] Open your browser at: http://127.0.0.1:5000"
 ./venv/bin/python app.py
