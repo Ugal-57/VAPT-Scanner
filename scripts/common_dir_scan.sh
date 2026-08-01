@@ -4,9 +4,7 @@
 #
 # Checks each alive host against a wordlist of common directories/paths.
 # Reports: HTTP status code, content length, and URL for each hit.
-# False positive mitigation: baseline fingerprint via random path (same logic
-# as dir_search.sh) — any response that matches the custom-404 hash is skipped.
-# Only 200, 301, 302, 403 responses are reported (not 404 / empty).
+# Re-written to use FFUF for blazing fast performance.
 
 if [ -z "$1" ] || [ ! -f "$1" ]; then
     echo "Usage: $0 <alive_subdomains.txt> [wordlist.txt]"
@@ -25,66 +23,60 @@ fi
 OUTPUT_FILE="common_dirs_found.txt"
 > "$OUTPUT_FILE"
 
+# Step 1: Pre-process the alive list to remove duplicates and trailing slashes
+UNIQUE_TARGETS="ffuf_targets.txt"
+cat "$ALIVE_LIST" | sed 's|/$||' | sort -u > "$UNIQUE_TARGETS"
+
 TOTAL_WORDS=$(wc -l < "$WORDLIST")
-echo "[+] Starting Common Directory Enumerator"
-echo "[+] Target List  : $ALIVE_LIST"
+TOTAL_TARGETS=$(wc -l < "$UNIQUE_TARGETS")
+
+echo "[+] Starting Common Directory Enumerator (FFUF Engine)"
+echo "[+] Target List  : $ALIVE_LIST ($TOTAL_TARGETS unique hosts)"
 echo "[+] Wordlist     : $WORDLIST ($TOTAL_WORDS entries)"
 echo "[+] Results File : $OUTPUT_FILE"
 echo "------------------------------------------------"
 
+# Step 2: Run FFUF in clusterbomb mode
+# -t 50 : 50 concurrent threads
+# -ac : Auto-calibration (filters wildcard responses automatically)
+# -mc 200 : Match only 200 OK status codes
+# -s : Silent (do not print standard ffuf output)
+# -json : Output results as JSON
+# We pipe the JSON output to jq to format it exactly like the old script
+
+echo "[*] Launching FFUF... This will run asynchronously."
+
+# Dynamically calculate threads based on CPU cores to adapt to any PC
+CORES=$(nproc 2>/dev/null || echo 4)
+THREADS=$((CORES * 15))
+if [ "$THREADS" -gt 250 ]; then THREADS=250; fi
+if [ "$THREADS" -lt 50 ]; then THREADS=50; fi
+echo "[*] Hardware Auto-Tuning: $CORES CPU cores detected. Scaling FFUF to $THREADS threads."
+
+
+# Echo all targets being scanned so the UI counter increments correctly
 while read -r URL; do
-    # Normalize — strip trailing slash
-    URL=$(echo "$URL" | sed 's|/$||')
     echo "[*] Scanning: $URL"
+done < "$UNIQUE_TARGETS"
 
-    # --- CUSTOM 404 FINGERPRINT (false positive mitigation) ---
-    RAND_PATH="/fp_baseline_$(date +%s%N | md5sum | head -c 8)"
-    CUSTOM_404_CONTENT=$(curl -s --connect-timeout 3 --max-time 5 -L "$URL$RAND_PATH" 2>/dev/null)
-    CUSTOM_404_HASH=$(echo -n "$CUSTOM_404_CONTENT" | md5sum | cut -d' ' -f1)
-
-    FOUND=0
-
-    while read -r WORD; do
-        # Skip blank lines and comments
-        [[ -z "$WORD" || "$WORD" == \#* ]] && continue
-
-        # Ensure leading slash
-        [[ "$WORD" != /* ]] && WORD="/$WORD"
-
-        TARGET="$URL$WORD"
-
-        # Get HTTP status code
-        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-            --connect-timeout 3 --max-time 6 "$TARGET" 2>/dev/null)
-
-        # Only report 200 OK
-        case "$HTTP_CODE" in
-            200) ;;
-            *) continue ;;
-        esac
-
-        # Get content for 200s — hash and compare against custom 404
-        if [ "$HTTP_CODE" = "200" ]; then
-            CONTENT=$(curl -s --connect-timeout 3 --max-time 6 "$TARGET" 2>/dev/null)
-            CONTENT_HASH=$(echo -n "$CONTENT" | md5sum | cut -d' ' -f1)
-            # Skip if response body matches custom 404
-            [ "$CONTENT_HASH" = "$CUSTOM_404_HASH" ] && continue
-            SIZE=$(echo -n "$CONTENT" | wc -c)
-        else
-            SIZE="-"
-        fi
-
-        echo "[FOUND] [$HTTP_CODE] $TARGET (Size: $SIZE)"
-        echo "$HTTP_CODE $TARGET" >> "$OUTPUT_FILE"
-        FOUND=$((FOUND + 1))
-
-    done < "$WORDLIST"
-
-    echo "[+] $URL — $FOUND paths found"
-
-done < "$ALIVE_LIST"
+ffuf -w "$UNIQUE_TARGETS:URL" -w "$WORDLIST:FUZZ" -u "URL/FUZZ" \
+    -t "$THREADS" -ac -mc 200 -s -json | \
+jq -r --unbuffered '
+    "[FOUND] [\(.status)] \(.url) (Size: \(.length))",
+    (.status | tostring) + " " + .url
+' | while read -r line; do
+    if [[ "$line" == "[FOUND]"* ]]; then
+        echo "$line"
+    else
+        # The alternate line is saved to the output file (HTTP_CODE URL)
+        echo "$line" >> "$OUTPUT_FILE"
+    fi
+done
 
 echo "------------------------------------------------"
 TOTAL=$(wc -l < "$OUTPUT_FILE" 2>/dev/null || echo 0)
 echo "[+] Scan complete. Total paths found: $TOTAL"
 echo "[+] Results saved to: $OUTPUT_FILE"
+
+# Clean up
+rm -f "$UNIQUE_TARGETS"

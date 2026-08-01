@@ -137,7 +137,7 @@ def run_subdomain_script(job_id, domain):
 def run_dirscan_script(job_id, alive_file, domain):
     """Run dir_search.sh <alive_subdomains.txt>, capturing output to results."""
     set_job_status(job_id, "running")
-    script = os.path.join(SCRIPTS_DIR, "dir_search.sh")
+    script = os.path.join(SCRIPTS_DIR, "dir_search_async.py")
 
     # Each dir scan gets its own results folder
     scan_id = f"dirscan_{domain}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -148,7 +148,7 @@ def run_dirscan_script(job_id, alive_file, domain):
     try:
         # The script writes exposed_secrets.txt in CWD — we run from scan_dir
         process = subprocess.Popen(
-            ["bash", script, alive_file],
+            ["python3", script, alive_file],
             cwd=scan_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -338,8 +338,8 @@ def run_gitdump_job(job_id, base_url, label):
         set_job_status(job_id, "failed")
 
 
-def run_common_dirscan_script(job_id, target_url, domain):
-    """Run common_dir_scan.sh against a single target URL."""
+def run_common_dirscan_script(job_id, target_url, domain, alive_file=None):
+    """Run common_dir_scan.sh against a single target URL or a list of alive subdomains."""
     set_job_status(job_id, "running")
     script = os.path.join(SCRIPTS_DIR, "common_dir_scan.sh")
     wordlist = os.path.join(SCRIPTS_DIR, "common.txt")
@@ -349,16 +349,19 @@ def run_common_dirscan_script(job_id, target_url, domain):
     os.makedirs(scan_dir, exist_ok=True)
     output_file = os.path.join(scan_dir, "common_dirs_found.txt")
 
-    # Write the single URL to a temp file so the script can read it
-    import tempfile
-    tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, dir=scan_dir)
-    tmp.write(target_url.strip() + "\n")
-    tmp.close()
-    tmp_file = tmp.name
+    if alive_file and os.path.exists(alive_file):
+        target_file = alive_file
+    else:
+        # Write the single URL to a temp file so the script can read it
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, dir=scan_dir)
+        tmp.write(target_url.strip() + "\n")
+        tmp.close()
+        target_file = tmp.name
 
     try:
         process = subprocess.Popen(
-            ["bash", script, tmp_file, wordlist],
+            ["bash", script, target_file, wordlist],
             cwd=scan_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -379,7 +382,8 @@ def run_common_dirscan_script(job_id, target_url, domain):
 
         # Clean up temp file
         try:
-            os.unlink(tmp_file)
+            if not alive_file:
+                os.unlink(target_file)
         except Exception:
             pass
 
@@ -691,12 +695,13 @@ def start_common_dir_scan():
     data = request.get_json()
     target_url = (data or {}).get("url", "").strip()
     domain = (data or {}).get("domain", "unknown").strip()
+    alive_file = (data or {}).get("alive_file", "").strip()
 
-    if not target_url:
-        return jsonify({"error": "url is required"}), 400
-    if not target_url.startswith(("http://", "https://")):
+    if not target_url and not alive_file:
+        return jsonify({"error": "url or alive_file is required"}), 400
+    if target_url and not target_url.startswith(("http://", "https://")):
         return jsonify({"error": "url must start with http:// or https://"}), 400
-    if any(c in target_url for c in [";", "&", "|", "$", "`"]):
+    if target_url and any(c in target_url for c in [";", "&", "|", "$", "`"]):
         return jsonify({"error": "invalid url"}), 400
 
     if not domain or domain == "unknown":
@@ -705,7 +710,7 @@ def start_common_dir_scan():
         domain = urlparse(target_url).netloc or target_url
 
     job_id = new_job("commondir", domain)
-    t = threading.Thread(target=run_common_dirscan_script, args=(job_id, target_url, domain), daemon=True)
+    t = threading.Thread(target=run_common_dirscan_script, args=(job_id, target_url, domain, alive_file), daemon=True)
     t.start()
     return jsonify({"job_id": job_id, "domain": domain})
 

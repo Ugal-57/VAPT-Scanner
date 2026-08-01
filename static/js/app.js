@@ -188,6 +188,15 @@ function resetSubBtn() {
 //     DIRECTORY SCANNER
 // ═════════════════════════════════════════
 let fileSource = 'scan';
+let commonFileSource = 'custom';
+
+function selectCommonSource(src) {
+  commonFileSource = src;
+  document.getElementById('csrc-from-scan').classList.toggle('active', src === 'scan');
+  document.getElementById('csrc-custom').classList.toggle('active', src === 'custom');
+  document.getElementById('csrc-scan-panel').style.display = src === 'scan' ? 'block' : 'none';
+  document.getElementById('csrc-custom-panel').style.display = src === 'custom' ? 'block' : 'none';
+}
 
 function selectFileSource(src) {
   fileSource = src;
@@ -352,8 +361,15 @@ function loadSubdomainResults(result) {
     display.textContent = result.alive_file || 'No alive domains file found';
     display.className = 'alive-file-path' + (result.alive_file ? '' : ' empty');
   }
+  const cDisplay = document.getElementById('c-alive-file-path-display');
+  if (cDisplay) {
+    cDisplay.textContent = result.alive_file || 'No alive domains file found';
+    cDisplay.className = 'alive-file-path' + (result.alive_file ? '' : ' empty');
+  }
   const labelEl = document.getElementById('dir-domain-label');
   if (labelEl && !labelEl.value) labelEl.value = result.domain;
+  const cLabelEl = document.getElementById('common-domain-label');
+  if (cLabelEl && !cLabelEl.value) cLabelEl.value = result.domain;
 
   document.getElementById('stat-total').textContent = result.total_subdomains || 0;
   document.getElementById('stat-alive').textContent = result.alive_count || 0;
@@ -427,6 +443,7 @@ function passToDirectoryScanner() {
   if (!state.aliveFile) { toast('No alive domains file yet', true); return; }
   switchTab('dirscan');
   selectFileSource('scan');
+  selectCommonSource('scan');
   toast('Alive domains loaded from subdomain scan ✓');
 }
 
@@ -712,32 +729,32 @@ function switchDirSubTab(tab) {
   document.getElementById('dsubtab-common').classList.toggle('active', tab === 'common');
 }
 
-// ─── Common scan file source ──────────────────────────────
-let commonFileSource = 'scan';
-
-function selectCommonFileSource(src) {
-  commonFileSource = src;
-  document.getElementById('csrc-from-scan').classList.toggle('active', src === 'scan');
-  document.getElementById('csrc-custom').classList.toggle('active', src === 'custom');
-  document.getElementById('csrc-scan-panel').style.display  = src === 'scan'   ? 'block' : 'none';
-  document.getElementById('csrc-custom-panel').style.display = src === 'custom' ? 'block' : 'none';
-}
-
 // ─── Start Common Dir Scan ────────────────────────────────
 function startCommonDirScan() {
-  const targetUrl = document.getElementById('common-target-url').value.trim();
+  let targetUrl = '';
+  let aliveFile = '';
+  let domain = document.getElementById('common-domain-label').value.trim() || 'unknown';
 
-  if (!targetUrl) { toast('Please enter a target URL', true); return; }
-  if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
-    toast('URL must start with http:// or https://', true); return;
+  if (commonFileSource === 'scan') {
+    if (!state.aliveFile) { toast('No subdomain scan completed yet.', true); return; }
+    aliveFile = state.aliveFile;
+    if (!domain || domain === 'unknown') domain = state.aliveFileDomain || 'unknown';
+  } else {
+    targetUrl = document.getElementById('common-target-url').value.trim();
+    if (!targetUrl) { toast('Please enter a target URL', true); return; }
+    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+      toast('URL must start with http:// or https://', true); return;
+    }
   }
+
   if (state.commonJob && state.commonJob.status === 'running') {
     toast('A common directory scan is already running', true); return;
   }
 
-  // Derive domain label from URL
-  let domain = 'unknown';
-  try { domain = new URL(targetUrl).hostname; } catch(e) {}
+  // Derive domain label from URL if custom
+  if (commonFileSource === 'custom' && (!domain || domain === 'unknown')) {
+    try { domain = new URL(targetUrl).hostname; } catch(e) {}
+  }
 
   // Reset UI
   clearTerminal('common-terminal');
@@ -754,13 +771,13 @@ function startCommonDirScan() {
   document.getElementById('stop-common-btn').style.display = 'flex';
 
   startElapsed('commonElapsedTimer', 'common-stat-elapsed');
-  termAppend('common-terminal', `[*] Target: ${targetUrl}`);
+  termAppend('common-terminal', `[*] Target: ${targetUrl || aliveFile}`);
   termAppend('common-terminal', `[*] Wordlist: common.txt (4750 entries) — reporting 200 OK only`);
 
   fetch('/api/scan/common-dirs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: targetUrl, domain }),
+    body: JSON.stringify({ url: targetUrl, domain: domain, alive_file: aliveFile })
   })
   .then(r => r.json())
   .then(data => {

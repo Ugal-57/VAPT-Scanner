@@ -15,29 +15,28 @@ echo "[+] Starting passive enumeration for: $DOMAIN"
 echo "[+] Results will be saved in: $OUTPUT_DIR/"
 
 # -------------------------------------------------------------------
-# Step 1: Passive Enumeration
+# Step 1: Passive Enumeration (Parallel Execution)
 # -------------------------------------------------------------------
+
+echo "[*] Launching all enumeration tools concurrently..."
 
 # 1. Subfinder
 if command -v subfinder &> /dev/null; then
-    echo "[*] Running Subfinder..."
-    subfinder -d "$DOMAIN" -silent > "$OUTPUT_DIR/subfinder.txt"
+    subfinder -d "$DOMAIN" -silent > "$OUTPUT_DIR/subfinder.txt" &
 else
     echo "[!] Subfinder not found. Skipping."
 fi
 
 # 2. Assetfinder
 if command -v assetfinder &> /dev/null; then
-    echo "[*] Running Assetfinder..."
-    assetfinder --subs-only "$DOMAIN" > "$OUTPUT_DIR/assetfinder.txt"
+    assetfinder --subs-only "$DOMAIN" > "$OUTPUT_DIR/assetfinder.txt" &
 else
     echo "[!] Assetfinder not found. Skipping."
 fi
 
 # 3. Amass (Passive mode with interactive-block)
 if command -v amass &> /dev/null; then
-    echo "[*] Running Amass..."
-    amass enum -passive -d "$DOMAIN" -silent </dev/null > "$OUTPUT_DIR/amass.txt" 2>/dev/null
+    amass enum -passive -d "$DOMAIN" -silent </dev/null > "$OUTPUT_DIR/amass.txt" 2>/dev/null &
 else
     echo "[!] Amass not found. Skipping."
 fi
@@ -45,8 +44,7 @@ fi
 # 4. Chaos (Checks for the standardized PDCP key)
 if command -v chaos &> /dev/null; then
     if [ -n "$PDCP_API_KEY" ]; then
-        echo "[*] Running Chaos..."
-        chaos -d "$DOMAIN" -silent > "$OUTPUT_DIR/chaos.txt"
+        chaos -d "$DOMAIN" -silent > "$OUTPUT_DIR/chaos.txt" &
     else
         echo "[!] Chaos found, but PDCP_API_KEY variable is empty. Skipping."
     fi
@@ -57,8 +55,7 @@ fi
 # 5. GitHub Search
 if command -v github-subdomains &> /dev/null; then
     if [ -n "$GITHUB_TOKEN" ]; then
-        echo "[*] Running GitHub Subdomains search..."
-        github-subdomains -d "$DOMAIN" -t "$GITHUB_TOKEN" -raw > "$OUTPUT_DIR/github.txt"
+        github-subdomains -d "$DOMAIN" -t "$GITHUB_TOKEN" -raw > "$OUTPUT_DIR/github.txt" &
     else
         echo "[!] github-subdomains found, but GITHUB_TOKEN variable is empty. Skipping."
     fi
@@ -67,9 +64,14 @@ else
 fi
 
 # 6. Stable Certificate Transparency Backups (Replacing unstable crt.sh)
-echo "[*] Querying alternative CT logs (CertSpotter & Anubis)..."
-curl -s "https://api.certspotter.com/v1/issuances?domain=$DOMAIN&include_subdomains=true&expand=dns_names" | jq -r '.[].dns_names[]' 2>/dev/null | grep -E "\.${DOMAIN}$" | sed 's/\*\.//g' > "$OUTPUT_DIR/certspotter.txt"
-curl -s "https://jldc.me/anubis/subdomains/$DOMAIN" | jq -r '.[]' 2>/dev/null | sed 's/\*\.//g' > "$OUTPUT_DIR/anubis.txt"
+(
+    curl -s "https://api.certspotter.com/v1/issuances?domain=$DOMAIN&include_subdomains=true&expand=dns_names" | jq -r '.[].dns_names[]' 2>/dev/null | grep -E "\.${DOMAIN}$" | sed 's/\*\.//g' > "$OUTPUT_DIR/certspotter.txt"
+    curl -s "https://jldc.me/anubis/subdomains/$DOMAIN" | jq -r '.[]' 2>/dev/null | sed 's/\*\.//g' > "$OUTPUT_DIR/anubis.txt"
+) &
+
+# Wait for all background enumeration jobs to finish
+wait
+echo "[*] All enumeration tools completed."
 
 
 # -------------------------------------------------------------------
@@ -87,8 +89,14 @@ echo "[+] Total unique subdomains found: $TOTAL_FOUND"
 # Step 4: Resolve Alive Domains via ProjectDiscovery httpx
 # -------------------------------------------------------------------
 if [ -f "$HOME/go/bin/httpx" ]; then
-    echo "[*] Checking for live domains with ProjectDiscovery httpx..."
-    cat "$OUTPUT_DIR/all_subdomains.txt" | "$HOME/go/bin/httpx" -silent -o "$OUTPUT_DIR/alive_subdomains.txt"
+    # Dynamically calculate threads based on CPU cores to adapt to any PC
+    CORES=$(nproc 2>/dev/null || echo 4)
+    THREADS=$((CORES * 15))
+    if [ "$THREADS" -gt 250 ]; then THREADS=250; fi
+    if [ "$THREADS" -lt 50 ]; then THREADS=50; fi
+    echo "[*] Hardware Auto-Tuning: $CORES CPU cores detected. Scaling httpx to $THREADS concurrent threads..."
+    
+    cat "$OUTPUT_DIR/all_subdomains.txt" | "$HOME/go/bin/httpx" -t "$THREADS" -rl 300 -timeout 3 -retries 1 -silent -o "$OUTPUT_DIR/alive_subdomains.txt"
     
     if [ -s "$OUTPUT_DIR/alive_subdomains.txt" ]; then
         "$(dirname "$0")/dedup.py" < "$OUTPUT_DIR/alive_subdomains.txt" > "$OUTPUT_DIR/alive_subdomains_tmp.txt"
