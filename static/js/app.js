@@ -2,6 +2,88 @@
    VAPT Scanner — Frontend Logic (app.js)
    ========================================================= */
 
+(function() {
+  const originalFetch = window.fetch;
+  window.fetch = function() {
+    let [resource, config] = arguments;
+    if (!config) config = {};
+    if (!config.headers) config.headers = {};
+    const token = sessionStorage.getItem('vapt_api_token');
+    if (token) {
+      config.headers['Authorization'] = 'Bearer ' + token;
+    }
+    return originalFetch(resource, config).then(res => {
+      if (res.status === 401) {
+        sessionStorage.removeItem('vapt_api_token');
+        const newToken = prompt("Authentication required. Enter API Token (SCANNER_API_TOKEN):");
+        if (newToken) {
+          sessionStorage.setItem('vapt_api_token', newToken);
+          config.headers['Authorization'] = 'Bearer ' + newToken;
+          return originalFetch(resource, config);
+        }
+      }
+      return res;
+    });
+  };
+
+  class AuthEventSource {
+    constructor(url) {
+      this.url = url;
+      this.controller = new AbortController();
+      this.onmessage = null;
+      this.onerror = null;
+      this.start();
+    }
+    async start() {
+      try {
+        const token = sessionStorage.getItem('vapt_api_token');
+        const headers = {};
+        if (token) headers['Authorization'] = 'Bearer ' + token;
+
+        const response = await originalFetch(this.url, { headers, signal: this.controller.signal });
+        if (!response.ok) {
+          if (response.status === 401) sessionStorage.removeItem('vapt_api_token');
+          throw new Error('HTTP ' + response.status);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream: true});
+          const lines = buffer.split('\n\n');
+          buffer = lines.pop();
+          for (const chunk of lines) {
+            if (chunk.startsWith('data: ') && this.onmessage) {
+              this.onmessage({ data: chunk.substring(6) });
+            }
+          }
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError' && this.onerror) {
+          this.onerror(err);
+        }
+      }
+    }
+    close() {
+      this.controller.abort();
+    }
+  }
+  window.EventSource = AuthEventSource;
+})();
+
+// All job streams must use the authenticated EventSource replacement installed
+// above.  Keeping this small adapter outside the private bootstrap scope avoids
+// leaking the implementation class while making a missing/late-loaded helper
+// an explicit, recoverable error for callers.
+function createAuthenticatedJobStream(url) {
+  if (typeof window.EventSource !== 'function') {
+    throw new Error('Authenticated SSE helper is unavailable.');
+  }
+  return new window.EventSource(url);
+}
+
 // ─── State ───────────────────────────────────────────────
 const state = {
   activeTab: 'subdomain',
@@ -68,6 +150,23 @@ function classifyLine(line) {
   if (line.startsWith('[*]')) return 'info';
   if (line.includes('EXPOSED')) return 'exposed';
   return '';
+}
+
+function el(tag, props = {}, children = []) {
+  const element = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'className') element.className = v;
+    else if (k === 'onclick') element.onclick = v;
+    else element.setAttribute(k, v);
+  }
+  children.forEach(child => {
+    if (typeof child === 'string' || typeof child === 'number') {
+      element.appendChild(document.createTextNode(child));
+    } else if (child) {
+      element.appendChild(child);
+    }
+  });
+  return element;
 }
 
 function clearTerminal(termId) {
@@ -202,21 +301,30 @@ function selectFileSource(src) {
   fileSource = src;
   document.getElementById('src-from-scan').classList.toggle('active', src === 'scan');
   document.getElementById('src-custom').classList.toggle('active', src === 'custom');
+  document.getElementById('src-single').classList.toggle('active', src === 'single');
   document.getElementById('src-scan-panel').style.display = src === 'scan' ? 'block' : 'none';
   document.getElementById('src-custom-panel').style.display = src === 'custom' ? 'block' : 'none';
+  document.getElementById('src-single-panel').style.display = src === 'single' ? 'block' : 'none';
 }
 
 function startDirScan() {
   let aliveFile = '';
+  let targetUrl = '';
   let domain = document.getElementById('dir-domain-label').value.trim() || 'unknown';
 
   if (fileSource === 'scan') {
     if (!state.aliveFile) { toast('No subdomain scan completed yet. Run subdomain scanner first.', true); return; }
     aliveFile = state.aliveFile;
     if (!domain || domain === 'unknown') domain = state.aliveFileDomain || 'unknown';
-  } else {
+  } else if (fileSource === 'custom') {
     aliveFile = document.getElementById('custom-alive-path').value.trim();
     if (!aliveFile) { toast('Please enter the path to alive_subdomains.txt', true); return; }
+  } else {
+    targetUrl = document.getElementById('dir-target-url').value.trim();
+    if (!targetUrl) { toast('Please enter a target URL', true); return; }
+    if (!/^(https?:\/\/)?[^\s/]+(?:\/[^\s]*)?$/i.test(targetUrl)) {
+      toast('Enter a valid hostname, IP address, or HTTP/HTTPS URL.', true); return;
+    }
   }
 
   if (state.dirJob && state.dirJob.status === 'running') {
@@ -238,12 +346,12 @@ function startDirScan() {
   document.getElementById('stop-dir-btn').style.display = 'flex';
 
   startElapsed('dirElapsedTimer', 'dir-stat-elapsed');
-  termAppend('dir-terminal', `[*] Starting directory scan using: ${aliveFile}`);
+  termAppend('dir-terminal', `[*] Starting Sensitive File Scan against: ${targetUrl || aliveFile}`);
 
   fetch('/api/scan/directories', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ alive_file: aliveFile, domain }),
+    body: JSON.stringify({ alive_file: aliveFile, target_url: targetUrl, domain }),
   })
   .then(r => r.json())
   .then(data => {
@@ -413,29 +521,69 @@ function renderSubTable(tab) {
   }
 
   list.forEach((host, i) => {
-    const tr = document.createElement('tr');
     const isAlive = tab === 'alive';
     const url = host.startsWith('http') ? host : `http://${host}`;
-    tr.innerHTML = `
-      <td class="num">${i + 1}</td>
-      <td class="host"><a href="${url}" target="_blank" rel="noopener">${host}</a></td>
-      <td><span class="badge ${isAlive ? 'badge-alive' : 'badge-sub'}">${isAlive ? 'ALIVE' : 'FOUND'}</span></td>
-      <td><a href="${url}" target="_blank" rel="noopener" class="btn-icon-only" title="Open">↗</a></td>
-    `;
+    const tr = el('tr', {}, [
+      el('td', {className: 'num'}, [i + 1]),
+      el('td', {className: 'host'}, [
+        el('a', {href: url, target: '_blank', rel: 'noopener'}, [host])
+      ]),
+      el('td', {}, [
+        el('span', {className: `badge ${isAlive ? 'badge-alive' : 'badge-sub'}`}, [isAlive ? 'ALIVE' : 'FOUND'])
+      ]),
+      el('td', {}, [
+        el('a', {href: url, target: '_blank', rel: 'noopener', className: 'btn-icon-only', title: 'Open'}, ['↗'])
+      ])
+    ]);
     tbody.appendChild(tr);
   });
+}
+
+// ─── Authenticated Download Helper ───────────────────────
+async function authenticatedDownload(filePath) {
+  const url = `/api/download?path=${encodeURIComponent(filePath)}`;
+  let response;
+  try {
+    response = await fetch(url); // fetch is patched — injects Authorization header
+  } catch (err) {
+    toast('Download failed: network error', true);
+    return;
+  }
+  if (response.status === 401) {
+    // The patched fetch already prompted for a new token on 401;
+    // if we still get here the user cancelled — don't download the error JSON.
+    toast('Authentication required to download files', true);
+    return;
+  }
+  if (!response.ok) {
+    toast('Download failed (server error)', true);
+    return;
+  }
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  // Derive a safe filename from Content-Disposition or the path itself
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const fnMatch = disposition.match(/filename[^;=\n]*=(['"]?)([^'"\n;]+)\1/);
+  const safeName = fnMatch ? fnMatch[2].replace(/[^\w\-_.]/g, '_') : filePath.split('/').pop().replace(/[^\w\-_.]/g, '_');
+  a.href = objectUrl;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(objectUrl);
 }
 
 // ─── Download ─────────────────────────────────────────────
 function downloadFile(type) {
   const path = type === 'alive' ? state.subResults._aliveFile : state.subResults._allFile;
   if (!path) { toast('File not available', true); return; }
-  window.location.href = `/api/download?path=${encodeURIComponent(path)}`;
+  authenticatedDownload(path);
 }
 
 function downloadDirFindings() {
   if (!state.dirResults._outputFile) { toast('No findings file available', true); return; }
-  window.location.href = `/api/download?path=${encodeURIComponent(state.dirResults._outputFile)}`;
+  authenticatedDownload(state.dirResults._outputFile);
 }
 
 // ─── Pass alive domains to dir scanner ───────────────────
@@ -473,13 +621,18 @@ function renderFindingsTable(findings) {
 
   findings.forEach((url, i) => {
     const type = guessFileType(url);
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td class="num">${i + 1}</td>
-      <td class="host"><a href="${url}" target="_blank" rel="noopener">${url}</a></td>
-      <td><span class="badge badge-exposed">${type}</span></td>
-      <td><a href="${url}" target="_blank" rel="noopener" class="btn-icon-only" title="Open">↗</a></td>
-    `;
+    const tr = el('tr', {}, [
+      el('td', {className: 'num'}, [i + 1]),
+      el('td', {className: 'host'}, [
+        el('a', {href: url, target: '_blank', rel: 'noopener'}, [url])
+      ]),
+      el('td', {}, [
+        el('span', {className: 'badge badge-exposed'}, [type])
+      ]),
+      el('td', {}, [
+        el('a', {href: url, target: '_blank', rel: 'noopener', className: 'btn-icon-only', title: 'Open'}, ['↗'])
+      ])
+    ]);
     tbody.appendChild(tr);
   });
 }
@@ -510,7 +663,8 @@ function refreshHistory() {
         list.innerHTML = '<div class="history-empty">No scans yet</div>';
         return;
       }
-      list.innerHTML = sessions.map(s => {
+      list.innerHTML = '';
+      sessions.forEach(s => {
         const dt = new Date(s.created_at).toLocaleString();
         const meta = s.type === 'subdomain'
           ? `Alive: ${s.result_summary?.alive_count ?? '—'}`
@@ -524,21 +678,28 @@ function refreshHistory() {
                       : canJump ? 'Click to view live scan →'
                       : '';
 
-        const onclickAttr = canLoad ? `onclick="loadHistoryItem('${s.id}','${s.type}')"` 
-                          : canJump ? `onclick="jumpToRunning('${s.id}', '${s.type}', '${s.created_at}')"`
-                          : '';
+        const itemClass = 'history-item' + (isClickable ? ' history-item--clickable' : '');
+        const typeText = s.type === 'subdomain' ? '◈ SUBDOMAIN' : s.type === 'commondir' ? '◈ COMMON DIR' : '◉ DIR SCAN';
 
-        return `<div class="history-item${isClickable ? ' history-item--clickable' : ''}" ${onclickAttr}>
-          <div class="history-item-top">
-            <div class="history-item-type">${s.type === 'subdomain' ? '◈ SUBDOMAIN' : s.type === 'commondir' ? '◈ COMMON DIR' : '◉ DIR SCAN'}</div>
-            <div class="history-item-status" style="color:${statusColor}">${s.status.toUpperCase()}</div>
-          </div>
-          <div class="history-item-domain">${s.domain}</div>
-          <div class="history-item-meta">${meta} · ${dt}</div>
-          ${isClickable ? `<div class="history-item-cta">${ctaText}</div>` : ''}
-        </div>`;
-
-      }).join('');
+        const itemEl = el('div', { className: itemClass }, [
+          el('div', { className: 'history-item-top' }, [
+            el('div', { className: 'history-item-type' }, [typeText]),
+            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.status.toUpperCase()])
+          ]),
+          el('div', { className: 'history-item-domain' }, [s.domain]),
+          el('div', { className: 'history-item-meta' }, [`${meta} · ${dt}`])
+        ]);
+        
+        if (isClickable) {
+          itemEl.appendChild(el('div', { className: 'history-item-cta' }, [ctaText]));
+          itemEl.onclick = () => {
+            if (canLoad) loadHistoryItem(s.id, s.type);
+            else if (canJump) jumpToRunning(s.id, s.type, s.created_at);
+          };
+        }
+        
+        list.appendChild(itemEl);
+      });
     })
     .catch(() => {});
 }
@@ -574,7 +735,7 @@ window.jumpToRunning = function(jobId, type, createdAt) {
       startElapsed('dirElapsedTimer', 'dir-stat-elapsed', createdAt);
       streamJob(jobId, 'dirscan');
     }
-  } else if (type === 'commondir') {
+  } else if (type === 'commondir' || type === 'hostscan') {
     switchTab('dirscan');
     switchDirSubTab('common');
     document.getElementById('common-terminal-card').style.display = 'block';
@@ -874,25 +1035,43 @@ function renderCommonFindingsTable(findings) {
   noMsg.style.display = 'none';
 
   findings.forEach((item, i) => {
-    const url   = typeof item === 'object' ? item.url  : item;
-    const code  = typeof item === 'object' ? item.code : '?';
+    const url      = typeof item === 'object' ? (item.url || '') : item;
+    const code     = typeof item === 'object' ? (item.code || '?') : '?';
+    const length   = typeof item === 'object' ? (item.length !== undefined ? item.length : '—') : '—';
+    const redirect = typeof item === 'object' ? (item.redirect || '') : '';
+
     const badgeClass = code === '200' ? 'badge-alive'
+                     : code === '301' || code === '302' ? 'badge-redirect'
                      : code === '403' ? 'badge-exposed'
                      : 'badge-sub';
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td class="num">${i + 1}</td>
-      <td class="host"><a href="${url}" target="_blank" rel="noopener">${url}</a></td>
-      <td><span class="badge ${badgeClass}">${code}</span></td>
-      <td><a href="${url}" target="_blank" rel="noopener" class="btn-icon-only" title="Open">↗</a></td>
-    `;
+
+    const redirectEl = redirect
+      ? el('a', {href: redirect, target: '_blank', rel: 'noopener', style: 'color:var(--cyan);font-size:0.78rem;font-family:var(--mono);'}, [`→ ${redirect}`])
+      : el('span', {style: 'color:var(--text-dim);font-size:0.75rem;'}, ['—']);
+
+    const tr = el('tr', {}, [
+      el('td', {className: 'num'}, [i + 1]),
+      el('td', {className: 'host'}, [
+        el('a', {href: url, target: '_blank', rel: 'noopener'}, [url])
+      ]),
+      el('td', {}, [
+        el('span', {className: `badge ${badgeClass}`}, [code])
+      ]),
+      el('td', {style: 'font-family:var(--mono);font-size:0.8rem;color:var(--text-secondary);'}, [
+        length !== '—' ? `${length} B` : '—'
+      ]),
+      el('td', {}, [redirectEl]),
+      el('td', {}, [
+        el('a', {href: url, target: '_blank', rel: 'noopener', className: 'btn-icon-only', title: 'Open'}, ['↗'])
+      ])
+    ]);
     tbody.appendChild(tr);
   });
 }
 
 function downloadCommonFindings() {
-  if (!state.commonResults || !state.commonResults._outputFile) { toast('No report available', true); return; }
-  window.location.href = `/api/download?path=${encodeURIComponent(state.commonResults._outputFile)}`;
+  if (!state.commonResults._outputFile) { toast('No findings file available', true); return; }
+  authenticatedDownload(state.commonResults._outputFile);
 }
 
 // ─── Init ─────────────────────────────────────────────────
@@ -920,6 +1099,244 @@ document.addEventListener('DOMContentLoaded', () => {
 
   refreshHistory();
 });
+
+// ─── Nuclei Web Vulnerability Scanner ─────────────────────
+const _switchBeforeNuclei = window.switchTab;
+window.switchTab = function(tab) {
+  _switchBeforeNuclei(tab);
+  const module = document.getElementById('module-nuclei');
+  const button = document.getElementById('tab-nuclei');
+  if (module) module.classList.toggle('hidden', tab !== 'nuclei');
+  if (button) button.classList.toggle('active', tab === 'nuclei');
+  if (tab === 'nuclei') loadNucleiTemplates();
+};
+
+let nucleiEventSource = null;
+let nucleiJobId = null;
+let nucleiReconnectTimer = null;
+let nucleiFinishing = false;
+let nucleiReconnectAttempt = 0;
+
+function isNucleiTerminalStatus(status) {
+  return ['completed', 'failed', 'CANCELLED', 'TIMED_OUT'].includes(status);
+}
+
+function clearNucleiReconnect() {
+  if (nucleiReconnectTimer) window.clearTimeout(nucleiReconnectTimer);
+  nucleiReconnectTimer = null;
+}
+
+function nucleiLine(line) {
+  const terminal = document.getElementById('nuclei-terminal');
+  if (!terminal) return;
+  const row = document.createElement('div'); row.textContent = line; terminal.appendChild(row); terminal.scrollTop = terminal.scrollHeight;
+}
+
+function importNucleiTargets(source) {
+  let values = [];
+  state.nucleiVirtualHostMappings = [];
+  if (source === 'subdomains' && state.subResults && state.subResults.alive_file) {
+    toast('Subdomain results are stored server-side; select targets from the live-host results when available.');
+  }
+  if (source === 'nmap' && state.ipResults && state.ipResults.result) {
+    const hosts = state.ipResults.result.hosts || [];
+    hosts.forEach(h => (h.ports || []).forEach(p => { if (['http','https','ssl/http'].includes((p.service || '').toLowerCase())) values.push(`${p.service === 'https' ? 'https' : 'http'}://${h.ip}:${p.port}`); }));
+  }
+  if (source === 'vhosts' && state.ipResults && state.ipResults.ip) {
+    (state.ipResults.candidates || []).filter(c => c.hostname).forEach(c => {
+      const scheme = 'http', port = 80;
+      values.push(`http://${c.hostname}`);
+      state.nucleiVirtualHostMappings.push({
+        original_target_ip: state.ipResults.ip, discovered_hostname: c.hostname,
+        scheme, port, discovery_source: (c.sources || []).join(',') || 'ip_recon',
+        discovery_evidence: {sources: c.sources || [], resolved_ips: c.resolved_ips || []},
+        authorization_status: 'authorized', authorized: true
+      });
+    });
+  }
+  if (values.length) { document.getElementById('nuclei-targets').value = [...new Set(values)].join('\n'); toast(`Imported ${values.length} web target(s).`); }
+}
+
+function startNucleiScan(profile) {
+  const targets = document.getElementById('nuclei-targets').value.split(/[\r\n,]+/).map(x => x.trim()).filter(Boolean);
+  if (!targets.length) return toast('Enter at least one target.', true);
+  if (!document.getElementById('nuclei-authorized').checked) return toast('Confirm authorization before scanning.', true);
+  if (nucleiEventSource) nucleiEventSource.close();
+  clearNucleiReconnect();
+  nucleiFinishing = false;
+  nucleiReconnectAttempt = 0;
+  document.getElementById('nuclei-terminal-card').style.display = 'block';
+  document.getElementById('nuclei-summary-card').style.display = 'none';
+  document.getElementById('nuclei-findings-card').style.display = 'none';
+  document.getElementById('nuclei-terminal').textContent = '';
+  document.getElementById('start-nuclei-btn').disabled = true;
+  document.getElementById('stop-nuclei-btn').style.display = 'inline-flex';
+  document.getElementById('nuclei-badge').textContent = 'RUNNING';
+  document.getElementById('nuclei-badge').className = 'module-badge module-badge--running';
+  fetch('/api/nuclei/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({targets, profile, authorized:true, virtual_host_mappings: state.nucleiVirtualHostMappings || []}) })
+    .then(r => r.json().then(x => ({ok:r.ok, x}))).then(({ok,x}) => {
+      if (!ok) throw new Error(x.error || 'Could not start Nuclei');
+      nucleiJobId = x.job_id;
+      localStorage.setItem('vapt_nuclei_job_id', nucleiJobId);
+      nucleiLine(`[+] Job ${nucleiJobId} started — ${x.profile}`);
+      attachNucleiStream(nucleiJobId);
+    }).catch(err => { nucleiLine(`[ERROR] ${err.message}`); finishNuclei('FAILED', {}); });
+}
+
+function attachNucleiStream(jobId) {
+  // This function only attaches to an existing job.  Starting a Nuclei job is
+  // deliberately restricted to startNucleiScan's single POST above.
+  if (!jobId || jobId !== nucleiJobId || nucleiFinishing) return;
+  clearNucleiReconnect();
+  if (nucleiEventSource) nucleiEventSource.close();
+  try {
+    nucleiEventSource = createAuthenticatedJobStream(`/api/jobs/${jobId}/stream`);
+  } catch (err) {
+    recoverNucleiStream(jobId, err);
+    return;
+  }
+  const source = nucleiEventSource;
+  source.onmessage = event => {
+    if (source !== nucleiEventSource || nucleiFinishing) return;
+    let message;
+    try { message = JSON.parse(event.data); }
+    catch (_) { nucleiLine('[WARN] Ignored malformed streaming event.'); return; }
+    nucleiReconnectAttempt = 0;
+    if (message.line) nucleiLine(message.line);
+    if (message.error) {
+      nucleiLine(`[ERROR] ${message.error}`);
+      source.close();
+      nucleiEventSource = null;
+      recoverNucleiStream(jobId, new Error(message.error));
+    } else if (message.done) {
+      finishNuclei(message.status, message.result || {});
+    }
+  };
+  source.onerror = error => {
+    if (source !== nucleiEventSource || nucleiFinishing) return;
+    source.close();
+    nucleiEventSource = null;
+    recoverNucleiStream(jobId, error);
+  };
+}
+
+function recoverNucleiStream(jobId, error) {
+  if (!jobId || jobId !== nucleiJobId || nucleiFinishing) return;
+  nucleiLine(`[WARN] Stream connection interrupted${error && error.message ? `: ${error.message}` : ''}. Checking job status…`);
+  // The stream is a browser observer only: never change a backend job's status
+  // because this request failed.  Ask the job manager and reconnect to the
+  // original id while it remains active.
+  fetch(`/api/jobs/${jobId}/status`)
+    .then(response => response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`)))
+    .then(job => {
+      if (jobId !== nucleiJobId || nucleiFinishing) return;
+      if (isNucleiTerminalStatus(job.status)) {
+        finishNuclei(job.status, job.result || {});
+        return;
+      }
+      nucleiReconnectAttempt += 1;
+      const delay = Math.min(1000 * (2 ** Math.min(nucleiReconnectAttempt, 4)), 15000);
+      nucleiLine(`[+] Job ${jobId} is ${job.status}; reconnecting stream in ${Math.ceil(delay / 1000)}s.`);
+      nucleiReconnectTimer = window.setTimeout(() => attachNucleiStream(jobId), delay);
+    })
+    .catch(statusError => {
+      if (jobId !== nucleiJobId || nucleiFinishing) return;
+      nucleiReconnectAttempt += 1;
+      const delay = Math.min(1000 * (2 ** Math.min(nucleiReconnectAttempt, 4)), 15000);
+      nucleiLine(`[WARN] Could not verify job status (${statusError.message}); retrying in ${Math.ceil(delay / 1000)}s.`);
+      nucleiReconnectTimer = window.setTimeout(() => attachNucleiStream(jobId), delay);
+    });
+}
+
+function finishNuclei(status, result) {
+  nucleiFinishing = true;
+  clearNucleiReconnect();
+  if (nucleiEventSource) { nucleiEventSource.close(); nucleiEventSource = null; }
+  document.getElementById('start-nuclei-btn').disabled = false;
+  document.getElementById('stop-nuclei-btn').style.display = 'none';
+  const badge = document.getElementById('nuclei-badge'); badge.textContent = status; badge.className = `module-badge ${status === 'COMPLETED' || status === 'completed' ? 'module-badge--done' : (status === 'CANCELLED' ? 'module-badge--orange' : 'module-badge--failed')}`;
+  renderNucleiResult(status, result);
+  if (isNucleiTerminalStatus(status)) localStorage.removeItem('vapt_nuclei_job_id');
+}
+
+function resumeNucleiJob() {
+  const jobId = localStorage.getItem('vapt_nuclei_job_id');
+  if (!jobId || nucleiJobId || nucleiFinishing) return;
+  fetch(`/api/jobs/${jobId}/status`)
+    .then(response => response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`)))
+    .then(job => {
+      if (job.type !== 'nuclei') return;
+      nucleiJobId = jobId;
+      nucleiFinishing = false;
+      document.getElementById('nuclei-terminal-card').style.display = 'block';
+      document.getElementById('start-nuclei-btn').disabled = !isNucleiTerminalStatus(job.status);
+      document.getElementById('stop-nuclei-btn').style.display = isNucleiTerminalStatus(job.status) ? 'none' : 'inline-flex';
+      if (isNucleiTerminalStatus(job.status)) finishNuclei(job.status, job.result || {});
+      else { nucleiLine(`[+] Reattached to existing job ${jobId} (${job.status}).`); attachNucleiStream(jobId); }
+    })
+    .catch(() => localStorage.removeItem('vapt_nuclei_job_id'));
+}
+
+document.addEventListener('DOMContentLoaded', resumeNucleiJob);
+
+const _stopScanBeforeNuclei = window.stopScan;
+window.stopScan = function(type) {
+  if (type === 'nuclei') {
+    if (!nucleiJobId || nucleiFinishing) { toast('No active Nuclei scan to stop', true); return; }
+    fetch(`/api/nuclei/cancel/${nucleiJobId}`, { method: 'POST' })
+      .then(response => response.json())
+      .then(data => {
+        if (data.error) toast(data.error, true);
+        else nucleiLine('[*] Cancellation requested; waiting for Nuclei child processes to terminate.');
+      })
+      .catch(error => toast('Nuclei cancellation failed: ' + error.message, true));
+    return;
+  }
+  _stopScanBeforeNuclei(type);
+};
+
+function renderNucleiResult(status, result) {
+  const categories = result.categories || {}; const findings = result.findings || [];
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const techEvidence = result.selection?.technology_evidence || {};
+  const validation = result.selection?.validation || {};
+  const validationFailures = Object.entries(result.selection?.validation_failures_by_reason || {}).map(([reason, count]) => `${count} × ${reason}`).join(' | ');
+  const detectedTech = techEvidence.detected || result.technologies || [];
+  const genericHttp = techEvidence.generic_http || [];
+  const routes = (result.virtual_host_mappings || []).map((mapping, index) => {
+    const health = (result.target_connectivity || [])[index] || {};
+    return `${esc(mapping.original_target_ip)} → ${esc(mapping.discovered_hostname)}:${esc(mapping.port)}; Host routing ${esc(health.host_header_routing ? 'verified' : 'failed')}; SNI ${esc(health.tls_sni ?? 'not applicable')}; HTTP ${esc(health.status_code ?? 'unknown')}`;
+  }).join('<br>');
+  let html = `<p><strong>Overall status:</strong> ${status}</p><p><strong>Targets:</strong> ${(result.targets || []).join(', ')}</p>${routes ? `<p><strong>Virtual-host routing:</strong><br>${routes}<br><strong>Actual scan target:</strong> logical hostname through the job-scoped IP-pinning proxy</p>` : ''}<p><strong>Technology evidence used:</strong> ${detectedTech.length ? esc(detectedTech.join(', ')) : 'none detected'}; inferred: ${techEvidence.inferred?.length ? esc(techEvidence.inferred.join(', ')) : 'none'}; generic HTTP observations: ${genericHttp.length}</p><p><strong>Validation progress:</strong> ${result.selection?.candidate_count ?? 0} candidates; ${result.selection?.candidates_filtered_by_applicability ?? 0} applicable; ${(result.selection?.selected_before_validation || []).length} selected${result.selection?.web_budget ? ` (budget ${result.selection.web_budget}; ${(result.selection.budget_excluded || []).length} excluded)` : ''}; ${validation.validated ?? 0} validated; ${validation.validation_failures ?? 0} failures; ${validation.cache_hits ?? 0} cache hits; batch ${validation.batches_completed ?? 0}/${validation.batches_total ?? 0}${validationFailures ? `<br><small>Validation failures: ${esc(validationFailures)}</small>` : ''}</p>`;
+  for (const [key, stage] of Object.entries(categories)) {
+    const evidence = stage.execution_evidence || {};
+    const execution = `${stage.execution_status || 'UNKNOWN'}: actually executed ${stage.actually_executed ?? 'UNKNOWN'}${stage.verified_executed ? ` (${stage.verified_executed} verified by matches)` : ''}; ${evidence.signed_templates_reported == null ? 'signed count unavailable' : `${evidence.signed_templates_reported} signed reported by Nuclei`}; ${stage.loaded_by_nuclei == null ? 'loaded count unavailable' : `${stage.loaded_by_nuclei} loaded (not execution proof)`}`;
+    const skipped = (stage.skipped || []).slice(0, 4).map(x => `${x.id}: ${x.reason}`).join(' | ');
+    const missing = (stage.missing_templates || []).map(x => `${x.id || 'unknown template'}: ${x.reason}`).join(' | ');
+    const cveCount = key === 'cve' ? `, ${stage.cve_classified_count ?? 0} CVE-classified` : '';
+    const skipSummary = Object.entries(stage.skipped_by_reason || {}).slice(0, 3).map(([reason, count]) => `${count} × ${reason}`).join(' | ');
+    html += `<div class="nuclei-stage"><strong>${esc(key.toUpperCase())}</strong> — ${esc(stage.status)}: ${stage.discovered_count ?? (stage.discovered || stage.candidate_templates || []).length} discovered${cveCount}, ${(stage.selected || []).length} selected, ${stage.validated ?? (stage.selected || []).length} validated, ${stage.passed_to_nuclei ?? (stage.selected || []).length} passed to Nuclei, ${stage.loaded_by_nuclei == null ? 'loaded UNKNOWN' : `${stage.loaded_by_nuclei} loaded`}, ${esc(execution)}, ${(stage.findings || []).length} grouped findings, ${stage.runtime_errors || 0} runtime errors; elapsed ${stage.elapsed_seconds ?? 'unknown'}s, remaining ${stage.remaining_seconds ?? 'unknown'}s, requests unavailable${stage.message ? ` — ${esc(stage.message)}` : ''}${skipSummary ? `<br><small>Skip reasons: ${esc(skipSummary)}</small>` : ''}${skipped ? `<br><small>Examples: ${esc(skipped)}</small>` : ''}${missing ? `<br><small>Missing: ${esc(missing)}</small>` : ''}</div>`;
+  }
+  if (status === 'CANCELLED') html += '<p>Nuclei scan cancelled by user.</p>';
+  else if (status === 'TIMED_OUT') html += '<p>Assessment timed out. Findings and diagnostics collected before termination are preserved; this was not a complete assessment.</p>';
+  else if (status === 'completed' || status === 'COMPLETED') html += findings.length ? '<p>Selected templates returned the findings below. Matches require validation.</p>' : '<p>Assessment completed. No findings were returned by the selected templates. This does not establish that the target is vulnerability-free.</p>';
+  document.getElementById('nuclei-summary').innerHTML = html; document.getElementById('nuclei-summary-card').style.display = 'block';
+  if (findings.length) { document.getElementById('nuclei-findings').innerHTML = `<table class="results-table"><thead><tr><th>Severity</th><th>Finding</th><th>Template</th><th>Target</th><th>Category</th><th>Occurrences</th><th>Evidence/details</th></tr></thead><tbody>${findings.map(f => `<tr><td>${esc(f.severity || 'unknown')}</td><td>${esc(f.name || '')}</td><td>${esc(f.template_id || '')}</td><td>${esc(f.matched_at || f.target || '')}</td><td>${esc(f.category || '')}</td><td>${f.occurrences || 1}</td><td><code>${esc((f.details || f.extracted_results || []).map(x => typeof x === 'string' ? x : (x.header || x.evidence || JSON.stringify(x))).join(', ') || '—')}</code></td></tr>`).join('')}</tbody></table>`; document.getElementById('nuclei-findings-card').style.display = 'block'; }
+}
+
+function uploadNucleiTemplate() {
+  const input = document.getElementById('nuclei-template-file'); if (!input.files.length) return toast('Choose a YAML template first.', true);
+  const fd = new FormData(); fd.append('template', input.files[0]);
+  fetch('/api/nuclei/templates/upload', {method:'POST', body:fd}).then(r=>r.json().then(x=>({ok:r.ok,x}))).then(({ok,x})=>{ if(!ok) throw new Error(x.error); toast('Template uploaded; approval is required.'); loadNucleiTemplates(); }).catch(e=>toast(e.message,true));
+}
+function loadNucleiTemplates() {
+  fetch('/api/nuclei/status').then(r=>r.json()).then(status => {
+    const el = document.getElementById('nuclei-template-status');
+    if (el) el.textContent = `Official templates: ${status.official_template_ref || 'unknown'}${status.official_template_commit ? ` (${status.official_template_commit.slice(0, 12)})` : ''} · provenance ${status.official_template_provenance_verified ? 'verified' : 'unverified'} · approved custom: ${status.custom_approved_count || 0}`;
+  }).catch(() => {});
+  fetch('/api/nuclei/templates').then(r=>r.json()).then(x=>{ const el=document.getElementById('nuclei-template-list'); if(!el) return; el.innerHTML=(x.templates||[]).filter(t=>t.source==='custom').map(t=>`<div class="nuclei-template-row"><code>${t.id}</code> · ${t.name} · ${t.approved && t.enabled ? 'APPROVED / ENABLED' : 'REVIEW REQUIRED'} <button class="btn-secondary" onclick="nucleiTemplateAction('approve','${t.id}')">Approve</button><button class="btn-secondary" onclick="nucleiTemplateAction('delete','${t.id}')">Delete</button></div>`).join('') || '<span class="module-subtitle">No custom templates uploaded.</span>'; }).catch(()=>{});
+}
+function nucleiTemplateAction(action,id) { fetch(`/api/nuclei/templates/${action}`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})}).then(r=>r.json()).then(x=>{if(x.error) toast(x.error,true); else loadNucleiTemplates();}); }
 
 // ─── Patch: sync common alive file display when subdomain scan completes ──
 const _origLoadSubResults = loadSubdomainResults;
@@ -980,14 +1397,12 @@ window.renderDomainList = function(domains, containerId, query = '') {
   domains.forEach(d => {
     if (query && !d.toLowerCase().includes(query.toLowerCase())) return;
     matchCount++;
-    const div = document.createElement('div');
-    div.className = 'domain-chip';
-    div.innerHTML = `
-      <span class="domain-chip-name" onclick="fillTargetDomain('${d}')">${d}</span>
-      <div class="domain-chip-actions">
-        <button class="copy-btn" onclick="copyToClipboard('${d}', this)" title="Copy">📋 Copy</button>
-      </div>
-    `;
+    const div = el('div', { className: 'domain-chip' }, [
+      el('span', { className: 'domain-chip-name', onclick: () => fillTargetDomain(d) }, [d]),
+      el('div', { className: 'domain-chip-actions' }, [
+        el('button', { className: 'copy-btn', onclick: (e) => copyToClipboard(d, e.target), title: 'Copy' }, ['📋 Copy'])
+      ])
+    ]);
     container.appendChild(div);
   });
   
@@ -1086,6 +1501,278 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     initMap();
   }
+});
+
+/* =========================================================
+   NMAP / NSE IP TARGET INTEGRATION
+   ========================================================= */
+state.nmapJob = null;
+state.nmapResults = null;
+state.nmapElapsedTimer = null;
+state.nmapProfileMetadata = null;
+
+function updateNmapPortDescription() {
+  const profile = document.getElementById('nmap-scan-profile')?.value;
+  const requested = (document.getElementById('nmap-ports-input')?.value || '').trim();
+  const output = document.getElementById('nmap-effective-ports');
+  if (!output) return;
+  if (profile === 'full') output.textContent = '1–65535 TCP (Full Port Range)';
+  else if (!requested || requested === 'quick') output.textContent = state.nmapProfileMetadata?.quick_port_description || '33 Common TCP Ports (Profile Default)';
+  else output.textContent = requested;
+}
+
+function renderNmapRecommendations(scripts) {
+  const box = document.getElementById('nmap-recommended-scripts');
+  if (!box) return;
+  box.innerHTML = '';
+  (scripts || []).forEach(script => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.textContent = script;
+    box.appendChild(chip);
+  });
+}
+
+function loadNmapMetadata() {
+  fetch('/api/ip/nmap/profiles')
+    .then(r => r.json())
+    .then(data => { state.nmapProfileMetadata = data; updateNmapPortDescription(); })
+    .catch(() => updateNmapPortDescription());
+  fetch('/api/ip/nmap/scripts')
+    .then(r => r.json())
+    .then(data => {
+      const badge = document.getElementById('nmap-availability');
+      if (!badge) return;
+      if (data.available && data.script_database_available && data.default_script_help_available) {
+        badge.textContent = 'Nmap + NSE READY';
+        badge.className = 'badge badge-alive';
+      } else {
+        badge.textContent = 'Nmap UNAVAILABLE';
+        badge.className = 'badge badge-dead';
+      }
+    })
+    .catch(() => {
+      const badge = document.getElementById('nmap-availability');
+      if (badge) { badge.textContent = 'Nmap CHECK FAILED'; badge.className = 'badge badge-dead'; }
+    });
+  fetch('/api/ip/nmap/recommend', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ services: [] }) })
+    .then(r => r.json()).then(data => renderNmapRecommendations(data.scripts || [])).catch(() => {});
+}
+
+function startNmapScan() {
+  const ip = (document.getElementById('ip-target-input').value || '').trim();
+  const scanProfile = document.getElementById('nmap-scan-profile').value;
+  const nseProfile = document.getElementById('nmap-nse-profile').value;
+  const ports = (document.getElementById('nmap-ports-input').value || '').trim();
+  const custom = (document.getElementById('nmap-custom-scripts').value || '')
+    .split(',').map(s => s.trim()).filter(Boolean);
+  const serviceHints = (state.nmapResults && state.nmapResults.parsed && state.nmapResults.parsed.hosts)
+    ? state.nmapResults.parsed.hosts.flatMap(h => (h.ports || []).map(p => `${p.port} ${p.service} ${p.product}`))
+    : [];
+  if (!ip) { toast('Please enter a target IP address first', true); return; }
+  if (state.nmapJob && ['pending', 'running'].includes(state.nmapJob.status)) { toast('An Nmap scan is already running', true); return; }
+  document.getElementById('nmap-terminal-card').style.display = 'block';
+  document.getElementById('nmap-results-card').style.display = 'none';
+  document.getElementById('start-nmap-btn').disabled = true;
+  document.getElementById('stop-nmap-btn').style.display = 'flex';
+  clearTerminal('nmap-terminal');
+  document.getElementById('nmap-terminal-title').textContent = `nmap — ${scanProfile} / ${nseProfile}`;
+  termAppend('nmap-terminal', `[*] Preparing ${scanProfile} scan for ${ip}`);
+  fetch('/api/ip/nmap/scan', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ ip, scan_profile: scanProfile, nse_profile: nseProfile, ports, custom_scripts: custom, service_hints: serviceHints }),
+  }).then(r => r.json()).then(data => {
+    if (data.error) { toast(data.error, true); resetNmapBtn(); return; }
+    if (data.port_description) {
+      const display = document.getElementById('nmap-effective-ports');
+      if (display) display.textContent = data.port_description;
+    }
+    state.nmapJob = { id: data.job_id, ip, status: 'running' };
+    startElapsed('nmapElapsedTimer', 'ip-stat-elapsed');
+    streamNmapJob(data.job_id);
+    refreshHistory();
+  }).catch(e => { toast('Failed to start Nmap: ' + e.message, true); resetNmapBtn(); });
+}
+
+function streamNmapJob(jobId) {
+  const sse = new EventSource(`/api/jobs/${jobId}/stream`);
+  sse.onmessage = event => {
+    const data = JSON.parse(event.data);
+    if (data.error) { termAppend('nmap-terminal', '[ERROR] ' + data.error); sse.close(); return; }
+    if (data.line) termAppend('nmap-terminal', data.line);
+    if (data.done) {
+      sse.close();
+      stopElapsed('nmapElapsedTimer');
+      if (state.nmapJob) state.nmapJob.status = data.status;
+      resetNmapBtn(data.status);
+      if (data.result) renderNmapAssessment(data.result, data.status);
+      if (data.result && data.result.parsed) renderNmapResults(data.result, data.status);
+      if (data.status === 'CANCELLED') {
+        toast('Nmap scan cancelled by user.');
+      } else if (data.status === 'TIMED_OUT') {
+        toast('Nmap scan timed out.', true);
+      } else if (data.status !== 'completed') {
+        toast('Nmap scan did not complete successfully.', true);
+      }
+    }
+  };
+  sse.onerror = () => {};
+}
+
+function resetNmapBtn(status) {
+  document.getElementById('start-nmap-btn').disabled = false;
+  document.getElementById('stop-nmap-btn').style.display = 'none';
+  if (status) {
+    const badge = document.getElementById('nmap-result-status');
+    if (badge) {
+      badge.textContent = status.toUpperCase();
+      badge.className = 'badge ' + (status === 'completed' ? 'badge-alive' : status === 'CANCELLED' ? 'badge-sub' : 'badge-dead');
+    }
+  }
+}
+
+function renderNmapAssessment(result, status) {
+  const box = document.getElementById('nmap-assessment-summary');
+  if (!box) return;
+  const assessment = result.assessment;
+  const execution = result.nse_execution;
+  if (!assessment && !execution) { box.style.display = 'none'; return; }
+  box.innerHTML = '';
+  box.style.display = 'block';
+  const heading = document.createElement('h3');
+  heading.textContent = assessment ? 'Vulnerability Assessment Summary' : 'NSE Execution Summary';
+  box.appendChild(heading);
+
+  if (!assessment) {
+    const addExecutionList = (title, entries) => {
+      if (!entries?.length) return;
+      const h = document.createElement('h3'); h.textContent = title; box.appendChild(h);
+      const ul = document.createElement('ul');
+      entries.forEach(entry => { const li = document.createElement('li'); li.textContent = typeof entry === 'string' ? entry : `${entry.script_id}: ${entry.reason}`; ul.appendChild(li); });
+      box.appendChild(ul);
+    };
+    addExecutionList('Requested Scripts', execution.requested_scripts);
+    addExecutionList('Scripts With XML Output', execution.scripts_with_xml_output);
+    addExecutionList('Scripts Without Reportable XML Output', execution.scripts_without_reportable_output);
+    addExecutionList('Skipped Scripts', execution.skipped_scripts);
+    addExecutionList('Timed-Out Scripts', execution.timed_out_scripts);
+    addExecutionList('Failed Scripts', execution.failed_scripts);
+    return;
+  }
+
+  const message = document.createElement('div');
+  if (status === 'CANCELLED') {
+    message.className = 'nmap-summary-warning';
+    message.textContent = 'Nmap scan cancelled by user.';
+  } else if (status === 'TIMED_OUT') {
+    message.className = 'nmap-summary-warning';
+    message.textContent = assessment.timed_out_scripts?.length
+      ? `NSE checks timed out: ${assessment.timed_out_scripts.join(', ')}. The assessment did not complete successfully.`
+      : 'NSE checks timed out. The assessment did not complete successfully.';
+  } else if (status === 'failed') {
+    message.className = 'nmap-summary-danger';
+    message.textContent = 'Nmap execution error. The vulnerability assessment did not complete.';
+  } else if (!assessment.selected_scripts.length) {
+    message.className = 'nmap-summary-warning';
+    message.textContent = 'No compatible vulnerability checks were selected because the discovered services did not match the available script requirements.';
+  } else if (!assessment.vulnerability_findings.length) {
+    message.className = 'nmap-summary-ok';
+    message.textContent = 'NSE checks completed. No vulnerability findings were reported by the selected scripts. This does not establish that the target is vulnerability-free.';
+  } else {
+    message.className = 'nmap-summary-danger';
+    message.textContent = `${assessment.vulnerability_findings.length} potential vulnerability finding(s) reported by NSE.`;
+  }
+  box.appendChild(message);
+
+  const addList = (title, entries, formatter, className = '') => {
+    if (!entries || !entries.length) return;
+    const h = document.createElement('h3'); h.textContent = title; box.appendChild(h);
+    const ul = document.createElement('ul'); if (className) ul.className = className;
+    entries.forEach(entry => { const li = document.createElement('li'); li.textContent = formatter(entry); ul.appendChild(li); });
+    box.appendChild(ul);
+  };
+  addList('Detected Services', assessment.detected_services, s => `${s.ip || 'host'}:${s.port || '?'} ${s.service || 'unknown'} ${s.product || ''} ${s.version || ''}`.trim());
+  addList('Selected NSE Scripts', assessment.selected_scripts, s => s);
+  addList('Skipped Scripts', assessment.skipped_scripts, s => `${s.script_id}: ${s.reason}`);
+  addList('Scripts With Returned Output', assessment.executed_scripts, s => s);
+  addList('Selected Scripts Without Returned Output', assessment.scripts_without_output, s => s);
+  addList('Timed-Out Scripts', assessment.timed_out_scripts, s => s, 'nmap-summary-warning');
+  addList('Failed Scripts', assessment.failed_scripts, s => s, 'nmap-summary-danger');
+  addList('Informational / Configuration Output', assessment.informational_results, s => `${s.script_id} on ${s.port == null ? 'host' : 'port ' + s.port}: ${s.result || 'output returned'}`);
+  addList('Potential Vulnerability Findings', assessment.vulnerability_findings, s => `${s.script_id} on ${s.port == null ? 'host' : 'port ' + s.port}: ${s.result || 'output returned'}`, 'nmap-summary-danger');
+}
+
+function renderNmapResults(result, status) {
+  const parsed = result.parsed || {};
+  const hosts = parsed.hosts || [];
+  const ports = hosts.flatMap(h => h.ports || []);
+  const scripts = hosts.flatMap(h => h.nse || []);
+  const portBody = document.getElementById('nmap-ports-tbody');
+  const nseBody = document.getElementById('nmap-nse-tbody');
+  const summary = document.getElementById('nmap-scan-summary');
+  portBody.innerHTML = '';
+  nseBody.innerHTML = '';
+  ports.forEach(p => {
+    const tr = document.createElement('tr');
+    [p.port, p.protocol, p.state, p.service, p.product, p.version].forEach(value => { const td = document.createElement('td'); td.textContent = value || '—'; tr.appendChild(td); });
+    portBody.appendChild(tr);
+  });
+  scripts.forEach(s => {
+    const tr = document.createElement('tr');
+    [s.port == null ? 'host' : s.port, s.script_id, s.result, s.classification].forEach(value => { const td = document.createElement('td'); td.textContent = value || '—'; tr.appendChild(td); });
+    nseBody.appendChild(tr);
+  });
+  if (!ports.length) { const tr = document.createElement('tr'); tr.innerHTML = '<td colspan="6">No ports were reported by Nmap.</td>'; portBody.appendChild(tr); }
+  if (!scripts.length) { const tr = document.createElement('tr'); tr.innerHTML = '<td colspan="4">No NSE output was reported.</td>'; nseBody.appendChild(tr); }
+  if (summary) {
+    const counts = parsed.port_state_counts || {};
+    const countText = ['open', 'closed', 'filtered', 'open|filtered', 'unfiltered']
+      .filter(state => counts[state] != null).map(state => `${counts[state]} ${state}`).join(' · ') || 'No individual port states reported';
+    const host = hosts[0] || {};
+    const reachability = host.reachability === 'inconclusive'
+      ? 'Inconclusive (Nmap was run with -Pn / user-set host state)'
+      : (host.reachability || host.status || 'unknown');
+    summary.innerHTML = '';
+    const line = document.createElement('div');
+    line.textContent = `Target: ${result.target_ip || host.ip || 'unknown'} · Profile: ${result.scan_profile || 'unknown'} · Ports: ${result.port_description || result.ports || 'unknown'} · NSE: ${result.nse_profile || 'none'} · Reachability: ${reachability} · States: ${countText} · Duration: ${parsed.scan_duration || 'unknown'}`;
+    summary.appendChild(line);
+    if (!counts.open && counts.filtered) {
+      const warning = document.createElement('div'); warning.className = 'nmap-summary-warning';
+      warning.textContent = 'Nmap executed successfully, but all scanned TCP ports were filtered or received no response. Verify that the target is online, the IP is current, and the VPN/network route is working.';
+      summary.appendChild(warning);
+    }
+    summary.style.display = 'block';
+  }
+  document.getElementById('nmap-results-card').style.display = 'block';
+  state.nmapResults = result;
+  const services = ports.map(p => `${p.service} ${p.product}`);
+  fetch('/api/ip/nmap/recommend', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ services }) })
+    .then(r => r.json()).then(data => renderNmapRecommendations(data.scripts || [])).catch(() => {});
+}
+
+const _prevStopScanNmap = window.stopScan;
+window.stopScan = function(type) {
+  if (type === 'nmap') {
+    if (!state.nmapJob || !state.nmapJob.id) { toast('No active Nmap scan to stop', true); return; }
+    fetch(`/api/jobs/${state.nmapJob.id}/stop`, { method: 'POST' }).then(r => r.json()).then(data => {
+      if (data.error) toast(data.error, true); else toast('■ Nmap scan stop requested.');
+    }).catch(e => toast('Stop failed: ' + e.message, true));
+    return;
+  }
+  _prevStopScanNmap(type);
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+  const nse = document.getElementById('nmap-nse-profile');
+  if (nse) nse.addEventListener('change', () => {
+    document.getElementById('nmap-custom-scripts-panel').style.display = nse.value === 'custom' ? 'block' : 'none';
+  });
+  const profile = document.getElementById('nmap-scan-profile');
+  const ports = document.getElementById('nmap-ports-input');
+  if (profile) profile.addEventListener('change', updateNmapPortDescription);
+  if (ports) ports.addEventListener('input', updateNmapPortDescription);
+  updateNmapPortDescription();
+  loadNmapMetadata();
 });
 
 
@@ -1440,7 +2127,8 @@ window.refreshHistory = function() {
         list.innerHTML = '<div class="history-empty">No scans yet</div>';
         return;
       }
-      list.innerHTML = sessions.map(s => {
+      list.innerHTML = '';
+      sessions.forEach(s => {
         const dt = new Date(s.created_at).toLocaleString();
         const meta = s.type === 'subdomain'
           ? `Alive: ${s.result_summary?.alive_count ?? '—'}`
@@ -1456,26 +2144,700 @@ window.refreshHistory = function() {
                       : canJump ? 'Click to view live scan →'
                       : '';
 
-        const onclickAttr = canLoad ? `onclick="loadHistoryItem('${s.id}','${s.type}')"`
-                          : canJump ? `onclick="jumpToRunning('${s.id}', '${s.type}', '${s.created_at}')"`
-                          : '';
-
         const typeLabel = s.type === 'subdomain' ? '◈ SUBDOMAIN'
                          : s.type === 'commondir' ? '◈ COMMON DIR'
                          : s.type === 'gitdump'   ? '⎋ GIT-DUMPER'
                          : '◉ DIR SCAN';
 
-        return `<div class="history-item${isClickable ? ' history-item--clickable' : ''}" ${onclickAttr}>
-          <div class="history-item-top">
-            <div class="history-item-type">${typeLabel}</div>
-            <div class="history-item-status" style="color:${statusColor}">${s.status.toUpperCase()}</div>
-          </div>
-          <div class="history-item-domain">${s.domain}</div>
-          <div class="history-item-meta">${meta} · ${dt}</div>
-          ${isClickable ? `<div class="history-item-cta">${ctaText}</div>` : ''}
-        </div>`;
-      }).join('');
+        const itemClass = 'history-item' + (isClickable ? ' history-item--clickable' : '');
+        const itemEl = el('div', { className: itemClass }, [
+          el('div', { className: 'history-item-top' }, [
+            el('div', { className: 'history-item-type' }, [typeLabel]),
+            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.status.toUpperCase()])
+          ]),
+          el('div', { className: 'history-item-domain' }, [s.domain]),
+          el('div', { className: 'history-item-meta' }, [`${meta} · ${dt}`])
+        ]);
+        
+        if (isClickable) {
+          itemEl.appendChild(el('div', { className: 'history-item-cta' }, [ctaText]));
+          itemEl.onclick = () => {
+            if (canLoad) loadHistoryItem(s.id, s.type);
+            else if (canJump) jumpToRunning(s.id, s.type, s.created_at);
+          };
+        }
+        list.appendChild(itemEl);
+      });
     })
     .catch(() => {});
 };
 
+
+/* =========================================================
+   IP TARGET MODE EXTENSION
+   ========================================================= */
+
+// Extend state
+state.ipJob = null;
+state.ipResults = { candidates: [] };
+state.ipElapsedTimer = null;
+
+// Wrap switchTab to also handle 'ip'
+const _prevSwitchTab = window.switchTab;
+window.switchTab = function(tab) {
+  _prevSwitchTab(tab);
+  const modIp = document.getElementById('module-ip');
+  const tabBtnIp = document.getElementById('tab-ip');
+  if (modIp) modIp.classList.toggle('hidden', tab !== 'ip');
+  if (tabBtnIp) tabBtnIp.classList.toggle('active', tab === 'ip');
+};
+
+// Wrap stopScan to handle 'ip'
+const _prevStopScan = window.stopScan;
+window.stopScan = function(type) {
+  if (type === 'ip') {
+    const job = state.ipJob;
+    if (!job || !job.id) { toast('No active IP discovery to stop', true); return; }
+    fetch(`/api/jobs/${job.id}/stop`, { method: 'POST' })
+      .then(r => r.json())
+      .then(data => {
+        if (data.error) { toast(data.error, true); return; }
+        toast('■ IP discovery stopped.');
+        resetIpBtn();
+      })
+      .catch(e => toast('Stop failed: ' + e.message, true));
+    return;
+  }
+  _prevStopScan(type);
+};
+
+function getIpTargetFullUrl() {
+  const ip = (document.getElementById('ip-target-input').value || '').trim();
+  const scheme = document.getElementById('ip-scheme-select').value || 'http://';
+  const port = (document.getElementById('ip-port-input').value || '').trim();
+  if (!ip) return null;
+  return `${scheme}${ip}${port ? ':' + port : ''}`;
+}
+
+function startIpDiscovery() {
+  const ip = (document.getElementById('ip-target-input').value || '').trim();
+  if (!ip) {
+    toast('Please enter a target IP address', true);
+    return;
+  }
+
+  if (state.ipJob && state.ipJob.status === 'running') {
+    toast('An IP discovery job is already running', true);
+    return;
+  }
+
+  // Reset UI
+  clearTerminal('ip-terminal');
+  document.getElementById('ip-terminal-card').style.display = 'block';
+  document.getElementById('ip-stats-row').style.display = 'grid';
+  document.getElementById('ip-results-card').style.display = 'none';
+  document.getElementById('ip-stat-discovered').textContent = '0';
+  document.getElementById('ip-stat-resolving').textContent = '0';
+  document.getElementById('ip-stat-elapsed').textContent = '0s';
+  document.getElementById('ip-terminal-title').textContent = `python — ip_discovery ${ip}`;
+  document.getElementById('ip-badge').textContent = 'RUNNING';
+  document.getElementById('ip-badge').className = 'module-badge module-badge--running';
+  document.getElementById('start-ip-btn').disabled = true;
+  document.getElementById('stop-ip-btn').style.display = 'flex';
+
+  startElapsed('ipElapsedTimer', 'ip-stat-elapsed');
+  termAppend('ip-terminal', `[*] Initiating IP reconnaissance for target: ${ip}`);
+
+  fetch('/api/ip/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ip }),
+  })
+  .then(r => r.json())
+  .then(data => {
+    if (data.error) {
+      toast(data.error, true);
+      resetIpBtn();
+      return;
+    }
+    state.ipJob = { id: data.job_id, ip: data.ip, status: 'running' };
+    streamIpJob(data.job_id);
+    refreshHistory();
+  })
+  .catch(e => {
+    toast('Failed to start IP discovery: ' + e.message, true);
+    resetIpBtn();
+  });
+}
+
+function streamIpJob(jobId) {
+  const termId = 'ip-terminal';
+  const sse = new EventSource(`/api/jobs/${jobId}/stream`);
+
+  sse.onmessage = (e) => {
+    const data = JSON.parse(e.data);
+
+    if (data.error) {
+      termAppend(termId, '[ERROR] ' + data.error);
+      sse.close();
+      resetIpBtn();
+      return;
+    }
+
+    if (data.line) {
+      termAppend(termId, data.line);
+    }
+
+    if (data.done) {
+      removeCursor(termId);
+      sse.close();
+      stopElapsed('ipElapsedTimer');
+      if (state.ipJob) state.ipJob.status = data.status;
+
+      if (data.status === 'completed') {
+        document.getElementById('ip-badge').textContent = 'DONE';
+        document.getElementById('ip-badge').className = 'module-badge module-badge--done';
+        loadIpDiscoveryResults(data.result);
+      } else {
+        document.getElementById('ip-badge').textContent = data.status === 'stopped' ? 'STOPPED' : 'FAILED';
+        document.getElementById('ip-badge').className = 'module-badge module-badge--failed';
+        if (data.status !== 'stopped') toast('IP discovery failed. Check terminal output.', true);
+      }
+      document.getElementById('start-ip-btn').disabled = false;
+      document.getElementById('stop-ip-btn').style.display = 'none';
+      refreshHistory();
+    }
+  };
+
+  sse.onerror = () => {
+    termAppend(termId, '[ERROR] Connection to server lost.');
+    sse.close();
+    resetIpBtn();
+  };
+}
+
+function resetIpBtn() {
+  document.getElementById('start-ip-btn').disabled = false;
+  document.getElementById('stop-ip-btn').style.display = 'none';
+  document.getElementById('ip-badge').textContent = 'READY';
+  document.getElementById('ip-badge').className = 'module-badge';
+  stopElapsed('ipElapsedTimer');
+}
+
+function loadIpDiscoveryResults(result) {
+  if (!result || !result.candidates) return;
+  state.ipResults = { candidates: result.candidates, ip: result.ip };
+
+  const resolvingCount = result.candidates.filter(c => c.resolves_to_target).length;
+  document.getElementById('ip-stat-discovered').textContent = result.candidates.length;
+  document.getElementById('ip-stat-resolving').textContent = resolvingCount;
+
+  renderIpCandidates(result.candidates);
+  document.getElementById('ip-results-card').style.display = 'block';
+
+  if (result.candidates.length > 0) {
+    toast(`✓ Discovered ${result.candidates.length} candidate hostname(s)! Review candidates below.`);
+  } else {
+    toast('Reconnaissance complete. No hostnames discovered from PTR or TLS cert.');
+  }
+}
+
+function renderIpCandidates(candidates) {
+  const tbody = document.getElementById('ip-results-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  if (!candidates || candidates.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-dim);padding:1.5rem;font-family:var(--mono);font-size:0.78rem;">No hostnames discovered. You can still scan the IP directly using the buttons above.</td></tr>`;
+    return;
+  }
+
+  candidates.forEach((cand, idx) => {
+    const tr = document.createElement('tr');
+
+    const tdNum = document.createElement('td');
+    tdNum.className = 'num';
+    tdNum.textContent = idx + 1;
+
+    const tdHost = document.createElement('td');
+    tdHost.className = 'host';
+    const code = document.createElement('code');
+    code.style.color = 'var(--text-primary)';
+    code.textContent = cand.hostname;
+    tdHost.appendChild(code);
+
+    const tdSources = document.createElement('td');
+    cand.sources.forEach(src => {
+      const sp = document.createElement('span');
+      sp.className = 'chip';
+      sp.style.marginRight = '0.3rem';
+      sp.style.padding = '0.15rem 0.5rem';
+      sp.style.fontSize = '0.72rem';
+      sp.textContent = src === 'reverse_dns' ? 'PTR' : 'TLS SAN';
+      tdSources.appendChild(sp);
+    });
+
+    const tdStatus = document.createElement('td');
+    if (cand.resolves_to_target) {
+      tdStatus.innerHTML = `<span style="color:var(--green);font-size:0.8rem;font-weight:500;">✓ Resolves to target IP</span>`;
+    } else {
+      const ips = (cand.resolved_ips && cand.resolved_ips.length) ? ` (${cand.resolved_ips.join(', ')})` : ' (no DNS)';
+      tdStatus.innerHTML = `<span style="color:var(--orange);font-size:0.8rem;font-weight:500;">⚠ Unverified Candidate${ips}</span>`;
+    }
+
+    const tdAction = document.createElement('td');
+    tdAction.style.cssText = 'display:flex;gap:0.4rem;flex-wrap:wrap;align-items:center;';
+
+    const btn = document.createElement('button');
+    btn.className = 'btn-secondary btn-secondary--small';
+    btn.textContent = 'Run Subdomain Scan →';
+    btn.title = 'Pre-fills domain in Subdomain Finder (requires manual start)';
+    btn.onclick = () => prefillDomainScan(cand.hostname);
+    tdAction.appendChild(btn);
+
+    const btnDir = document.createElement('button');
+    btnDir.className = 'btn-primary btn-primary--small';
+    btnDir.style.cssText = 'background:linear-gradient(135deg,#00d4ff,#0090b3);box-shadow:0 2px 8px rgba(0,212,255,0.2);font-size:0.72rem;padding:0.3rem 0.7rem;';
+    btnDir.textContent = '📂 Run Directory Scan';
+    btnDir.title = 'Run hostname-aware directory scan (connects to IP, uses hostname for Host/SNI)';
+    btnDir.onclick = () => openHostscanConfig(cand, state.ipResults.ip || '');
+    tdAction.appendChild(btnDir);
+
+    tr.appendChild(tdNum);
+    tr.appendChild(tdHost);
+    tr.appendChild(tdSources);
+    tr.appendChild(tdStatus);
+    tr.appendChild(tdAction);
+    tbody.appendChild(tr);
+  });
+}
+
+function prefillDomainScan(hostname) {
+  const domInput = document.getElementById('domain-input');
+  if (domInput) domInput.value = hostname;
+  switchTab('subdomain');
+  toast(`Candidate "${hostname}" loaded into Subdomain Finder. Click Start Scan to begin.`);
+}
+
+function scanIpSensitiveFiles() {
+  const targetUrl = getIpTargetFullUrl();
+  if (!targetUrl) {
+    toast('Please enter a target IP address first', true);
+    return;
+  }
+  const ip = (document.getElementById('ip-target-input').value || '').trim();
+
+  // Switch to directory scanner tab
+  switchTab('dirscan');
+  switchDirSubTab('sensitive');
+
+  // Trigger directly via /api/scan/directories with target_url
+  clearTerminal('dir-terminal');
+  document.getElementById('dir-terminal-card').style.display = 'block';
+  document.getElementById('dir-stats-row').style.display = 'grid';
+  document.getElementById('dir-results-card').style.display = 'none';
+  document.getElementById('dir-stat-scanned').textContent = '0';
+  document.getElementById('dir-stat-found').textContent = '0';
+  document.getElementById('dir-stat-elapsed').textContent = '0s';
+  document.getElementById('dir-terminal-title').textContent = `python — dir_search_async.py ${targetUrl}`;
+  document.getElementById('dir-badge').textContent = 'RUNNING';
+  document.getElementById('dir-badge').className = 'module-badge module-badge--running module-badge--orange';
+  document.getElementById('start-dir-btn').disabled = true;
+  document.getElementById('stop-dir-btn').style.display = 'flex';
+
+  startElapsed('dirElapsedTimer', 'dir-stat-elapsed');
+  termAppend('dir-terminal', `[*] Starting Sensitive File Scan on direct IP target: ${targetUrl}`);
+
+  fetch('/api/scan/directories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_url: targetUrl, domain: ip }),
+  })
+  .then(r => r.json())
+  .then(data => {
+    if (data.error) { toast(data.error, true); resetDirBtn(); return; }
+    state.dirJob = { id: data.job_id, domain: ip, status: 'running' };
+    streamJob(data.job_id, 'dirscan');
+    refreshHistory();
+  })
+  .catch(e => { toast('Failed to start scan: ' + e.message, true); resetDirBtn(); });
+}
+
+function scanIpCommonDirs() {
+  const targetUrl = getIpTargetFullUrl();
+  if (!targetUrl) {
+    toast('Please enter a target IP address first', true);
+    return;
+  }
+  const ip = (document.getElementById('ip-target-input').value || '').trim();
+
+  // Switch to directory scanner common tab
+  switchTab('dirscan');
+  switchDirSubTab('common');
+  selectCommonSource('custom');
+
+  // Set the inputs on the common tab
+  const commonUrlInput = document.getElementById('common-target-url');
+  if (commonUrlInput) commonUrlInput.value = targetUrl;
+  const commonLabelInput = document.getElementById('common-domain-label');
+  if (commonLabelInput) commonLabelInput.value = ip;
+
+  toast(`Loaded ${targetUrl} into Common Directory Scanner. Click Start to run or review options.`);
+}
+
+function downloadIpCandidates() {
+  if (!state.ipResults || !state.ipResults.candidates || !state.ipResults.candidates.length) {
+    toast('No candidates to export', true);
+    return;
+  }
+  const jsonStr = JSON.stringify(state.ipResults, null, 2);
+  const blob = new Blob([jsonStr], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `ip_recon_${state.ipResults.ip || 'candidates'}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+
+/* =========================================================
+   HOSTNAME-AWARE DIRECTORY SCANNING (Additive Extension)
+   ========================================================= */
+
+// ─── State for hostscan ───────────────────────────────────
+state.hostscanJob = null;
+state.hostscanPending = null;  // { cand, ip } waiting for confirm
+state.hostscanProto = 'https';
+
+// ─── Open config modal ───────────────────────────────────
+function openHostscanConfig(cand, ip) {
+  state.hostscanPending = { cand, ip };
+  state.hostscanProto = 'https';
+
+  // Set defaults from candidate
+  const defaultPort = 443;
+  document.getElementById('hs-port-input').value = defaultPort;
+
+  // Highlight selected protocol
+  document.getElementById('hs-proto-https').style.opacity = '1';
+  document.getElementById('hs-proto-http').style.opacity = '0.4';
+
+  // Summary
+  const verifiedLabel = cand.resolves_to_target
+    ? '<span style="color:var(--green)">✓ Verified</span>'
+    : '<span style="color:var(--orange)">⚠ Unverified</span>';
+  const sourceLabel = (cand.sources || []).map(s =>
+    s === 'reverse_dns' ? 'PTR' : s.replace('tls_cert_', 'TLS ').toUpperCase()
+  ).join(', ');
+
+  document.getElementById('hostscan-config-summary').innerHTML =
+    `<div>Hostname&nbsp;&nbsp;&nbsp;: <b>${cand.hostname}</b></div>` +
+    `<div>Target IP&nbsp;&nbsp;: <b>${ip}</b></div>` +
+    `<div>Source&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;: <b>${sourceLabel}</b></div>` +
+    `<div>DNS Status : ${verifiedLabel}</div>`;
+
+  const modal = document.getElementById('hostscan-config-modal');
+  modal.style.display = 'flex';
+}
+
+function closeHostscanConfigModal() {
+  document.getElementById('hostscan-config-modal').style.display = 'none';
+  state.hostscanPending = null;
+}
+
+function selectHostscanProto(proto) {
+  state.hostscanProto = proto;
+  document.getElementById('hs-proto-https').style.opacity = proto === 'https' ? '1' : '0.4';
+  document.getElementById('hs-proto-http').style.opacity  = proto === 'http'  ? '1' : '0.4';
+  const portEl = document.getElementById('hs-port-input');
+  if (!portEl.value || portEl.value === '443' || portEl.value === '80') {
+    portEl.value = proto === 'https' ? '443' : '80';
+  }
+}
+
+// ─── Launch hostscan (from config modal) ─────────────────
+function launchHostscan() {
+  if (!state.hostscanPending) { toast('No candidate selected', true); return; }
+  const { cand, ip } = state.hostscanPending;
+  const port = parseInt(document.getElementById('hs-port-input').value, 10);
+  if (!port || port < 1 || port > 65535) {
+    toast('Invalid port number', true); return;
+  }
+
+  closeHostscanConfigModal();
+
+  // If unverified, show confirmation modal first
+  if (!cand.resolves_to_target) {
+    _showUnverifiedModal(cand, ip, port, state.hostscanProto);
+  } else {
+    _startHostscanJob(ip, cand.hostname, state.hostscanProto, port, false, cand);
+  }
+}
+
+// ─── Unverified confirmation modal ───────────────────────
+function _showUnverifiedModal(cand, ip, port, proto) {
+  state.hostscanPending = { cand, ip, port, proto };
+
+  const sourceLabel = (cand.sources || []).map(s =>
+    s === 'reverse_dns' ? 'PTR' : s.replace('tls_cert_', 'TLS ').toUpperCase()
+  ).join(', ');
+  const resolvedIps = cand.resolved_ips && cand.resolved_ips.length
+    ? cand.resolved_ips.join(', ')
+    : 'Not resolved';
+
+  document.getElementById('hostscan-modal-body').innerHTML =
+    `<div style="margin-bottom:0.8rem;"><b>Hostname:</b> ${cand.hostname}</div>` +
+    `<div><b>Target IP:</b> ${ip}</div>` +
+    `<div><b>Source:</b> ${sourceLabel}</div>` +
+    `<div><b>Forward DNS:</b> <span style="color:var(--orange)">${resolvedIps}</span></div>` +
+    `<div><b>Protocol:</b> ${proto}   <b>Port:</b> ${port}</div>`;
+
+  const modal = document.getElementById('hostscan-modal');
+  modal.style.display = 'flex';
+}
+
+function closeHostscanModal() {
+  document.getElementById('hostscan-modal').style.display = 'none';
+  state.hostscanPending = null;
+}
+
+function confirmUnverifiedHostscan() {
+  if (!state.hostscanPending) return;
+  const { cand, ip, port, proto } = state.hostscanPending;
+  closeHostscanModal();
+  _startHostscanJob(ip, cand.hostname, proto, port, true, cand);
+}
+
+// ─── Start Hostscan & Transfer Ownership to Directory Scanner ─
+function _startHostscanJob(ip, hostname, protocol, port, acceptUnverified, candMeta) {
+  if ((state.hostscanJob && state.hostscanJob.status === 'running') ||
+      (state.commonJob && state.commonJob.status === 'running')) {
+    toast('A directory scan is already running.', true);
+    return;
+  }
+
+  const defaultPort = (protocol === 'https' ? 443 : 80);
+  const targetUrl = (port === defaultPort)
+    ? `${protocol}://${hostname}`
+    : `${protocol}://${hostname}:${port}`;
+
+  // 1. Navigate to Directory Scanner module
+  switchTab('dirscan');
+  switchDirSubTab('common');
+  selectCommonSource('custom');
+
+  // 2. Populate inputs with hostname-based target
+  const urlInput = document.getElementById('common-target-url');
+  if (urlInput) urlInput.value = targetUrl;
+  const labelInput = document.getElementById('common-domain-label');
+  if (labelInput) labelInput.value = hostname;
+
+  // 3. Render Target Information Banner
+  const banner = document.getElementById('hostscan-target-banner');
+  const details = document.getElementById('hostscan-banner-details');
+  if (banner && details) {
+    const srcList = candMeta && candMeta.sources ? candMeta.sources.join(', ') : 'TLS SAN';
+    const isVer = candMeta && candMeta.resolves_to_target;
+    const verText = isVer ? '<span style="color:var(--green)">Verified</span>' : '<span style="color:var(--orange)">Unverified (Operator Accepted)</span>';
+
+    details.innerHTML =
+      `<div><b>Hostname:</b> ${hostname}</div>` +
+      `<div><b>Pinned Target IP:</b> ${ip}</div>` +
+      `<div><b>Protocol:</b> ${protocol.toUpperCase()}</div>` +
+      `<div><b>Port:</b> ${port}</div>` +
+      `<div><b>Scan Type:</b> Hostname-Aware Directory Enumeration</div>` +
+      `<div><b>Discovery Source:</b> ${srcList}</div>` +
+      `<div><b>Verification:</b> ${verText}</div>`;
+    banner.style.display = 'block';
+  }
+
+  // 4. Reset Directory Scanner Terminal & Stats
+  clearTerminal('common-terminal');
+  document.getElementById('common-terminal-card').style.display = 'block';
+  document.getElementById('common-stats-row').style.display = 'grid';
+  document.getElementById('common-results-card').style.display = 'none';
+  document.getElementById('common-stat-scanned').textContent = '0';
+  document.getElementById('common-stat-found').textContent = '0';
+  document.getElementById('common-stat-elapsed').textContent = '0s';
+  document.getElementById('common-terminal-title').textContent =
+    `ffuf — hostscan ${targetUrl}/FUZZ (pinned to ${ip}:${port})`;
+  document.getElementById('dir-badge').textContent = 'RUNNING';
+  document.getElementById('dir-badge').className = 'module-badge module-badge--running module-badge--orange';
+  document.getElementById('start-common-btn').disabled = true;
+  document.getElementById('stop-common-btn').style.display = 'flex';
+
+  startElapsed('commonElapsedTimer', 'common-stat-elapsed');
+  termAppend('common-terminal', `[*] Hostname-Aware Directory Scan starting`);
+  termAppend('common-terminal', `[*] Target IP   : ${ip}`);
+  termAppend('common-terminal', `[*] Hostname    : ${hostname}`);
+  termAppend('common-terminal', `[*] URL Pattern : ${targetUrl}/FUZZ`);
+  termAppend('common-terminal', `[*] IP Pinning  : Connecting directly to ${ip}:${port}`);
+
+  // 5. Fire single API call to create and start the hostscan job
+  fetch('/api/ip/hostscan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ip, hostname, protocol, port, accept_unverified: acceptUnverified }),
+  })
+  .then(r => r.json())
+  .then(data => {
+    if (data.error === 'unverified_candidate') {
+      toast('Backend requires explicit acceptance for unverified candidate.', true);
+      resetCommonBtn();
+      return;
+    }
+    if (data.error) {
+      toast(data.error, true);
+      resetCommonBtn();
+      return;
+    }
+    // Register job under hostscanJob and commonJob so Directory Scanner owns it
+    state.hostscanJob = { id: data.job_id, hostname, ip, status: 'running' };
+    state.commonJob = { id: data.job_id, domain: hostname, status: 'running' };
+
+    // Stream directly into common-terminal
+    streamCommonJob(data.job_id);
+    refreshHistory();
+  })
+  .catch(e => {
+    toast('Failed to start scan: ' + e.message, true);
+    resetCommonBtn();
+  });
+}
+
+// ─── Wrap stopScan to handle hostscan jobs ────────────────
+const _prevStopScanHs = window.stopScan;
+window.stopScan = function(type) {
+  if (type === 'commondir' && state.hostscanJob && state.hostscanJob.status === 'running') {
+    const job = state.hostscanJob;
+    fetch(`/api/jobs/${job.id}/stop`, { method: 'POST' })
+      .then(r => r.json())
+      .then(data => {
+        if (data.error) { toast(data.error, true); return; }
+        toast('■ Hostname-aware scan stopped.');
+        resetCommonBtn();
+      })
+      .catch(e => toast('Stop failed: ' + e.message, true));
+    return;
+  }
+  _prevStopScanHs(type);
+};
+
+// ─── Wrap refreshHistory to label hostscan entries ───────
+const _prevRefreshHistoryHs = window.refreshHistory;
+window.refreshHistory = function() {
+  fetch('/api/sessions')
+    .then(r => r.json())
+    .then(sessions => {
+      const list = document.getElementById('history-list');
+      if (!sessions.length) {
+        list.innerHTML = '<div class="history-empty">No scans yet</div>';
+        return;
+      }
+      list.innerHTML = '';
+      sessions.forEach(s => {
+        const dt = new Date(s.created_at).toLocaleString();
+        const meta = s.type === 'subdomain'
+          ? `Alive: ${s.result_summary?.alive_count ?? '—'}`
+          : s.type === 'gitdump'
+          ? `Dump: ${s.status === 'completed' ? 'done' : s.status}`
+          : s.type === 'hostscan'
+          ? `Paths: ${s.result_summary?.total_findings ?? '—'}`
+          : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
+        const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
+        const canLoad    = s.status === 'completed';
+        const canJump    = s.status === 'running';
+        const isClickable = canLoad || canJump;
+
+        const ctaText = canLoad ? 'Click to view results →'
+                      : canJump ? 'Click to view live scan →'
+                      : '';
+
+        const typeLabel = s.type === 'subdomain' ? '◈ SUBDOMAIN'
+                         : s.type === 'commondir' ? '◈ COMMON DIR'
+                         : s.type === 'gitdump'   ? '⎋ GIT-DUMPER'
+                         : s.type === 'hostscan'  ? '📂 HOST SCAN'
+                         : s.type === 'ip_discovery' ? '🌐 IP RECON'
+                         : '◉ DIR SCAN';
+
+        const itemClass = 'history-item' + (isClickable ? ' history-item--clickable' : '');
+        const itemEl = el('div', { className: itemClass }, [
+          el('div', { className: 'history-item-top' }, [
+            el('div', { className: 'history-item-type' }, [typeLabel]),
+            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.status.toUpperCase()])
+          ]),
+          el('div', { className: 'history-item-domain' }, [s.domain]),
+          el('div', { className: 'history-item-meta' }, [`${meta} · ${dt}`])
+        ]);
+
+        if (isClickable) {
+          itemEl.appendChild(el('div', { className: 'history-item-cta' }, [ctaText]));
+          itemEl.onclick = () => {
+            if (canLoad) loadHistoryItem(s.id, s.type);
+            else if (canJump) jumpToRunning(s.id, s.type, s.created_at);
+          };
+        }
+        list.appendChild(itemEl);
+      });
+    })
+    .catch(() => {});
+};
+
+// ─── Wrap loadHistoryItem for hostscan ───────────────────
+const _prevLoadHistoryItemHs = window.loadHistoryItem;
+window.loadHistoryItem = function(jobId, type) {
+  if (type !== 'hostscan') { _prevLoadHistoryItemHs(jobId, type); return; }
+
+  toast('Loading hostscan results...');
+  fetch(`/api/jobs/${jobId}/status`)
+    .then(r => r.json())
+    .then(job => {
+      if (job.error) { toast('Could not load job', true); return; }
+      switchTab('dirscan');
+      switchDirSubTab('common');
+
+      const result = job.result || {};
+      const findings = result.findings || [];
+      state.commonResults = { findings, _outputFile: result.output_file };
+
+      document.getElementById('common-stats-row').style.display = 'grid';
+      document.getElementById('common-stat-found').textContent = findings.length;
+      document.getElementById('common-stat-scanned').textContent = '1';
+      document.getElementById('common-stat-elapsed').textContent = '—';
+      document.getElementById('common-terminal-title').textContent =
+        `ffuf — hostscan ${result.protocol}://${result.hostname} (pinned to ${result.ip}:${result.port})`;
+      document.getElementById('dir-badge').textContent = 'DONE';
+      document.getElementById('dir-badge').className = 'module-badge module-badge--done';
+      document.getElementById('common-results-card').style.display = 'block';
+      document.getElementById('common-terminal-card').style.display = 'none';
+      renderCommonFindingsTable(findings);
+
+      toast(findings.length > 0
+        ? `📂 Loaded: ${findings.length} paths`
+        : '✓ No paths found');
+      document.getElementById('history-panel').classList.remove('open');
+    })
+    .catch(e => toast('Failed: ' + e.message, true));
+};
+
+// ─── Init ─────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', () => {
+  state.hostscanJob = null;
+  state.hostscanPending = null;
+  state.hostscanProto = 'https';
+
+  // Close modals on background click
+  const hsModal = document.getElementById('hostscan-modal');
+  const hsCfgModal = document.getElementById('hostscan-config-modal');
+  if (hsModal) hsModal.addEventListener('click', e => { if (e.target === hsModal) closeHostscanModal(); });
+  if (hsCfgModal) hsCfgModal.addEventListener('click', e => { if (e.target === hsCfgModal) closeHostscanConfigModal(); });
+
+  // Port input: update default when protocol buttons change
+  const portEl = document.getElementById('hs-port-input');
+  if (portEl) {
+    portEl.addEventListener('keydown', e => { if (e.key === 'Enter') launchHostscan(); });
+  }
+});

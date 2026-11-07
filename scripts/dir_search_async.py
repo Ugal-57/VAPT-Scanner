@@ -117,9 +117,11 @@ async def main():
     with open(alive_list, 'r') as f:
         domains = sorted(list(set(line.strip() for line in f if line.strip())))
 
-    # Dynamic concurrency based on CPU count
+    # Dynamic concurrency based on CPU count and env vars
     cpu_count = os.cpu_count() or 4
-    concurrency = min(cpu_count * 10, 150)
+    multiplier = int(os.environ.get("THREAD_MULTIPLIER", 10))
+    max_threads = int(os.environ.get("MAX_THREADS", 150))
+    concurrency = min(cpu_count * multiplier, max_threads)
     
     # Timeouts
     timeout = aiohttp.ClientTimeout(total=7, connect=4, sock_read=4)

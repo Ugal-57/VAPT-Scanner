@@ -102,31 +102,6 @@ body {
   0%,100% { opacity:1; }
   50% { opacity:0.4; }
 }
-.nav-logos-container {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  height: 50px;
-  margin-left: 14px;
-  border-radius: 6px;
-  background-color: #ffffff;
-  padding: 4px 12px;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.1);
-  transition: all 0.3s ease;
-}
-.nav-logos-container:hover {
-  box-shadow: 0 0 12px rgba(255, 255, 255, 0.3);
-  transform: translateY(-1px);
-}
-.nav-logo-emblem, .nav-logo-i4c {
-  height: 100%;
-  object-fit: contain;
-}
-.nav-logo-divider {
-  width: 1px;
-  height: 80%;
-  background-color: #94a3b8;
-}
 
 /* ── MAIN LAYOUT ── */
 .main-content {
@@ -359,6 +334,27 @@ body {
 .badge-dead   { background: rgba(255,68,102,0.08); color: var(--red); border: 1px solid rgba(255,68,102,0.2); }
 .badge-sub    { background: rgba(0,212,255,0.08); color: var(--cyan); border: 1px solid rgba(0,212,255,0.2); }
 .badge-exposed{ background: rgba(255,68,102,0.15); color: var(--red); border: 1px solid rgba(255,68,102,0.4); }
+
+/* ── NMAP / NSE IP TARGET CARD ── */
+.nmap-card { border-color: rgba(0,212,255,0.22); }
+.nmap-warning { color: var(--yellow); font-family: var(--mono); font-size: 0.68rem; margin-top: 0.35rem; }
+.nmap-controls { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.8rem; }
+.nmap-select, .nmap-text-input { display: block; background: var(--bg3); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.65rem 0.8rem; margin-top: 0.35rem; }
+.nmap-select { color: var(--text); cursor: pointer; }
+.nmap-actions { display: flex; gap: 0.8rem; margin-top: 1rem; }
+.nmap-result-section { margin-top: 1.2rem; }
+.nmap-result-section h3 { color: var(--cyan); font-size: 0.78rem; font-family: var(--mono); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 0.55rem; }
+.table-scroll { overflow-x: auto; }
+.nmap-assessment-summary { background: rgba(0,212,255,0.04); border: 1px solid rgba(0,212,255,0.18); border-radius: var(--radius); padding: 0.9rem 1rem; font-size: 0.78rem; line-height: 1.6; }
+.nmap-assessment-summary h3 { color: var(--cyan); font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; margin: 0.2rem 0 0.35rem; }
+.nmap-assessment-summary ul { margin: 0.25rem 0 0.7rem 1.2rem; color: var(--text-secondary); }
+.nmap-assessment-summary .nmap-summary-warning { color: var(--yellow); }
+.nmap-assessment-summary .nmap-summary-danger { color: var(--red); }
+.nmap-assessment-summary .nmap-summary-ok { color: var(--green); }
+
+@media (max-width: 760px) {
+  .nmap-controls { grid-template-columns: 1fr; }
+}
 
 /* ── DIR SCANNER SUB-TABS ── */
 .dir-subtab-bar {
@@ -687,3 +683,13 @@ body {
 .domain-chip-actions button:hover {
   color: var(--green); background: rgba(0,255,140,0.1);
 }
+
+.badge-redirect {
+  background: rgba(0, 212, 255, 0.15);
+  color: var(--cyan);
+  border: 1px solid rgba(0, 212, 255, 0.35);
+}
+/* Nuclei assessment additions */
+.nuclei-stage { padding:.65rem .8rem; margin:.35rem 0; border-left:2px solid var(--green, #00ff9d); background:rgba(0,255,157,.04); font-family:var(--mono); font-size:.78rem; }
+.nuclei-template-row { padding:.55rem .7rem; margin:.3rem 0; border:1px solid rgba(0,255,157,.16); border-radius:6px; font-size:.78rem; }
+.nuclei-template-row .btn-secondary { margin-left:.45rem; padding:.25rem .55rem; font-size:.7rem; }

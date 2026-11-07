@@ -28,3 +28,41 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Python caches and test artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+env/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Runtime data and scan evidence
+data/
+results/
+reports/
+logs/
+uploads/
+screenshots/
+pcaps/
+artifacts/
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Build artifacts
+build/
+dist/

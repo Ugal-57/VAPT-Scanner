@@ -28,6 +28,12 @@
       <button class="nav-tab active" id="tab-subdomain" onclick="switchTab('subdomain')">
         <span class="tab-icon">◈</span> Subdomain Finder
       </button>
+      <button class="nav-tab" id="tab-ip" onclick="switchTab('ip')">
+        <span class="tab-icon">🌐</span> IP Target
+      </button>
+      <button class="nav-tab" id="tab-nuclei" onclick="switchTab('nuclei')">
+        <span class="tab-icon">⚡</span> Web Vulnerability Scanner
+      </button>
       <button class="nav-tab" id="tab-dirscan" onclick="switchTab('dirscan')">
         <span class="tab-icon">◉</span> Directory Scanner
       </button>
@@ -38,12 +44,7 @@
     <div class="nav-status">
       <span class="status-dot" id="server-dot"></span>
       <span class="status-label" id="server-label">Connected</span>
-      <div class="nav-logos-container">
-        <img src="/static/images/emblem.png" alt="National Emblem" class="nav-logo-emblem" title="National Emblem of India" />
-        <div class="nav-logo-divider"></div>
-        <img src="/static/images/i4c_logo.webp" alt="I4C Logo" class="nav-logo-i4c" title="I4C (Indian Cyber Crime Coordination Centre)" />
-      </div>
-    </div>
+    
   </nav>
 
   <!-- ── MAIN CONTENT ── -->
@@ -198,6 +199,202 @@
     </section>
 
     <!-- ══════════════════════════════════════════════ -->
+    <!--  MODULE — IP TARGET MODE                      -->
+    <!-- ══════════════════════════════════════════════ -->
+    <section class="module hidden" id="module-ip">
+
+      <div class="module-header">
+        <div class="module-title-group">
+          <h1 class="module-title">IP Target Reconnaissance</h1>
+          <p class="module-subtitle">Reverse DNS PTR · TLS Certificate SAN Extraction · Direct IP Web Scanning</p>
+        </div>
+        <div class="module-badge" id="ip-badge">READY</div>
+      </div>
+
+      <!-- Input card -->
+      <div class="card input-card">
+        <label class="input-label" for="ip-target-input">TARGET IP ADDRESS</label>
+        <div class="input-row">
+          <div class="input-wrapper" style="flex: 2;">
+            <span class="input-prefix">⬡</span>
+            <input
+              type="text"
+              id="ip-target-input"
+              class="domain-input"
+              placeholder="10.10.10.10"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div class="input-wrapper" style="max-width: 140px;">
+            <select id="ip-scheme-select" class="domain-input" style="cursor: pointer; padding-left: 0.8rem; background: var(--bg-card); color: var(--text-primary); border: none; outline: none; width: 100%;">
+              <option value="http://">http://</option>
+              <option value="https://">https://</option>
+            </select>
+          </div>
+          <div class="input-wrapper" style="max-width: 130px;">
+            <span class="input-prefix">:</span>
+            <input
+              type="text"
+              id="ip-port-input"
+              class="domain-input"
+              placeholder="Port"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <button class="btn-primary" id="start-ip-btn" onclick="startIpDiscovery()">
+            <span class="btn-icon">▶</span>
+            <span class="btn-text">Discover Hostnames</span>
+          </button>
+          <button class="btn-stop" id="stop-ip-btn" onclick="stopScan('ip')" style="display:none">
+            <span class="btn-icon">■</span> Stop
+          </button>
+        </div>
+
+        <!-- Direct IP Actions (R2: Independent of hostname discovery) -->
+        <div style="margin-top: 1.2rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.8rem;">
+          <div class="target-chips-label" style="margin: 0;">DIRECT IP SCAN ACTIONS (INDEPENDENT OF HOSTNAME DISCOVERY):</div>
+          <div style="display: flex; gap: 0.6rem;">
+            <button class="btn-secondary" id="btn-ip-sensitive-scan" onclick="scanIpSensitiveFiles()">
+              🔐 Scan Sensitive Files
+            </button>
+            <button class="btn-secondary" id="btn-ip-common-scan" onclick="scanIpCommonDirs()">
+              📂 Scan Common Directories
+            </button>
+          </div>
+        </div>
+
+        <div class="tool-chips" style="margin-top: 1rem;">
+          <span class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">reverse-dns (PTR)</span>
+          <span class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">tls-cert-san (:443)</span>
+          <span class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">rfc-safety-validated</span>
+          <span class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">vpn/ctf-ready (10.x, 172.x, 192.168.x)</span>
+        </div>
+      </div>
+
+      <!-- Nmap / NSE Scanner (additive IP-target integration) -->
+      <div class="card nmap-card" id="nmap-scanner-card">
+        <div class="results-header">
+          <div>
+            <h2 class="results-title">Nmap Network Scanner</h2>
+            <div class="nmap-warning">Authorized targets only. NSE “safe” is not guaranteed harmless; review the script list before running.</div>
+          </div>
+          <span class="badge badge-sub" id="nmap-availability">Checking Nmap…</span>
+        </div>
+        <div class="nmap-controls">
+          <label class="input-label">SCAN PROFILE
+            <select id="nmap-scan-profile" class="domain-input nmap-select">
+              <option value="quick">Quick Port Scan</option>
+              <option value="full">Full TCP Port Scan</option>
+              <option value="service">Service Detection</option>
+            </select>
+          </label>
+          <label class="input-label">PORTS
+            <input id="nmap-ports-input" class="domain-input nmap-text-input" value="" placeholder="Profile default, 22,80,443 or 8000-8100" />
+            <span id="nmap-effective-ports" class="module-subtitle">33 Common TCP Ports (Profile Default)</span>
+          </label>
+          <label class="input-label">NSE PROFILE
+            <select id="nmap-nse-profile" class="domain-input nmap-select">
+              <option value="none">No NSE</option>
+              <option value="safe">Safe Discovery</option>
+              <option value="default">Default NSE</option>
+              <option value="vuln">Vulnerability Assessment</option>
+              <option value="custom">Custom Script Selection</option>
+            </select>
+          </label>
+        </div>
+        <div id="nmap-custom-scripts-panel" style="display:none;margin-top:0.9rem;">
+          <label class="input-label" for="nmap-custom-scripts">CUSTOM NSE SCRIPTS (comma-separated installed non-intrusive IDs)</label>
+          <input id="nmap-custom-scripts" class="domain-input nmap-text-input" placeholder="http-title,ssl-cert" />
+        </div>
+        <div class="nmap-recommendations">
+          <div class="input-label">RECOMMENDED SERVICE-AWARE SCRIPTS</div>
+          <div id="nmap-recommended-scripts" class="tool-chips"><span class="chip">Run service detection to populate recommendations</span></div>
+        </div>
+        <div class="nmap-actions">
+          <button class="btn-primary" id="start-nmap-btn" onclick="startNmapScan()"><span class="btn-icon">▶</span> Start Nmap Scan</button>
+          <button class="btn-stop" id="stop-nmap-btn" onclick="stopScan('nmap')" style="display:none"><span class="btn-icon">■</span> Stop</button>
+        </div>
+      </div>
+
+      <div class="card terminal-card" id="nmap-terminal-card" style="display:none">
+        <div class="terminal-header"><div class="terminal-dots"><span class="dot dot-red"></span><span class="dot dot-yellow"></span><span class="dot dot-green"></span></div><span class="terminal-title" id="nmap-terminal-title">nmap</span><button class="btn-icon-only" onclick="clearTerminal('nmap-terminal')" title="Clear">⌫</button></div>
+        <div class="terminal-body" id="nmap-terminal"></div>
+      </div>
+
+      <div class="card results-card" id="nmap-results-card" style="display:none">
+        <div class="results-header"><h2 class="results-title">Nmap Results</h2><span class="badge badge-sub" id="nmap-result-status"></span></div>
+        <div id="nmap-scan-summary" class="nmap-assessment-summary" style="display:none"></div>
+        <div id="nmap-assessment-summary" class="nmap-assessment-summary" style="display:none"></div>
+        <div class="nmap-result-section"><h3>Discovered Ports and Services</h3><div class="table-scroll"><table class="results-table"><thead><tr><th>Port</th><th>Protocol</th><th>State</th><th>Service</th><th>Product</th><th>Version</th></tr></thead><tbody id="nmap-ports-tbody"></tbody></table></div></div>
+        <div class="nmap-result-section"><h3>NSE Results</h3><div class="table-scroll"><table class="results-table"><thead><tr><th>Port</th><th>Script ID</th><th>Result</th><th>Classification</th></tr></thead><tbody id="nmap-nse-tbody"></tbody></table></div></div>
+      </div>
+
+      <!-- Stats row -->
+      <div class="stats-row" id="ip-stats-row" style="display:none">
+        <div class="stat-card">
+          <span class="stat-value" id="ip-stat-discovered">0</span>
+          <span class="stat-label">Candidate Hostnames</span>
+        </div>
+        <div class="stat-card stat-card--alive">
+          <span class="stat-value" id="ip-stat-resolving">0</span>
+          <span class="stat-label">Forward Verified to Target</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-value" id="ip-stat-elapsed">0s</span>
+          <span class="stat-label">Elapsed</span>
+        </div>
+      </div>
+
+      <!-- Terminal -->
+      <div class="card terminal-card" id="ip-terminal-card" style="display:none">
+        <div class="terminal-header">
+          <div class="terminal-dots">
+            <span class="dot dot-red"></span>
+            <span class="dot dot-yellow"></span>
+            <span class="dot dot-green"></span>
+          </div>
+          <span class="terminal-title" id="ip-terminal-title">python — ip_discovery</span>
+          <button class="btn-icon-only" onclick="clearTerminal('ip-terminal')" title="Clear">⌫</button>
+        </div>
+        <div class="terminal-body" id="ip-terminal"></div>
+      </div>
+
+      <!-- Results Card (R2: Unverified candidates, operator confirmation required) -->
+      <div class="card results-card" id="ip-results-card" style="display:none">
+        <div class="results-header">
+          <h2 class="results-title">Discovered Hostnames</h2>
+          <div class="results-actions">
+            <button class="btn-secondary" id="btn-dl-ip-results" onclick="downloadIpCandidates()">
+              ↓ Export Candidates (JSON)
+            </button>
+          </div>
+        </div>
+
+        <div class="auth-banner auth-banner--info" style="margin-bottom: 1rem;">
+          ℹ️ <strong>Unverified Candidates:</strong> Discovered hostnames from reverse DNS and TLS SAN are candidate targets. They are <strong>never scanned automatically</strong>. Review the candidates below and click <strong>"Run Subdomain Scan →"</strong> to load a confirmed target into the Subdomain Finder.
+        </div>
+
+        <div id="ip-results-table-container">
+          <table class="results-table" id="ip-results-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Candidate Hostname</th>
+                <th>Source(s)</th>
+                <th>Forward DNS Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="ip-results-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ══════════════════════════════════════════════ -->
     <!--  MODULE 2 — DIRECTORY SCANNER (two sub-tabs) -->
     <!-- ══════════════════════════════════════════════ -->
     <section class="module hidden" id="module-dirscan">
@@ -228,7 +425,17 @@
 
         <!-- Input card -->
         <div class="card input-card">
-          <div class="file-source-row">
+                  <!-- Hostname-Aware IP Pinning Target Information Banner -->
+        <div class="auth-banner auth-banner--info" id="hostscan-target-banner" style="display:none;margin-bottom:1.2rem;border-color:rgba(0,212,255,0.4);background:rgba(0,212,255,0.06);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+            <div style="font-weight:600;color:var(--cyan);font-size:0.85rem;">🌐 Hostname-Aware Virtual Host Scan (IP Pinned)</div>
+            <button class="btn-icon-only" onclick="document.getElementById('hostscan-target-banner').style.display='none'" style="font-size:0.75rem;">✕</button>
+          </div>
+          <div id="hostscan-banner-details" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0.4rem 1.2rem;font-size:0.78rem;font-family:var(--mono);color:var(--text-secondary);">
+          </div>
+        </div>
+
+        <div class="file-source-row">
             <div class="file-source-option active" id="src-from-scan" onclick="selectFileSource('scan')">
               <span class="source-icon">⟳</span>
               <span>From Last Subdomain Scan</span>
@@ -236,6 +443,10 @@
             <div class="file-source-option" id="src-custom" onclick="selectFileSource('custom')">
               <span class="source-icon">📁</span>
               <span>Custom File Path</span>
+            </div>
+            <div class="file-source-option" id="src-single" onclick="selectFileSource('single')">
+              <span class="source-icon">🔗</span>
+              <span>Single Target URL</span>
             </div>
           </div>
 
@@ -253,6 +464,17 @@
                 <span class="input-prefix">📄</span>
                 <input type="text" id="custom-alive-path" class="domain-input"
                   placeholder="/path/to/alive_subdomains.txt" spellcheck="false" />
+              </div>
+            </div>
+          </div>
+
+          <div id="src-single-panel" style="display:none">
+            <label class="input-label" for="dir-target-url">TARGET URL</label>
+            <div class="input-row">
+              <div class="input-wrapper" style="flex:1">
+                <span class="input-prefix">↗</span>
+                <input type="text" id="dir-target-url" class="domain-input"
+                  placeholder="https://example.com" spellcheck="false" autocomplete="url" />
               </div>
             </div>
           </div>
@@ -452,8 +674,10 @@
               <thead>
                 <tr>
                   <th>#</th>
-                  <th>URL</th>
+                  <th>Path / URL</th>
                   <th>HTTP Code</th>
+                  <th>Size</th>
+                  <th>Redirect</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -468,6 +692,47 @@
 
       </div><!-- /dirpanel-common -->
 
+    </section>
+
+    <!-- ══════════════════════════════════ -->
+    <!--  MODULE — WEB VULNERABILITY SCANNER -->
+    <section class="module hidden" id="module-nuclei">
+      <div class="module-header">
+        <div class="module-title-group">
+          <h1 class="module-title">Web Vulnerability Scanner</h1>
+          <p class="module-subtitle">Curated Nuclei checks · technology-aware selection · one consolidated assessment</p>
+        </div>
+        <div class="module-badge" id="nuclei-badge">READY</div>
+      </div>
+      <div class="card input-card">
+        <label class="input-label" for="nuclei-targets">AUTHORIZED TARGETS</label>
+        <textarea id="nuclei-targets" class="domain-input" rows="3" placeholder="https://example.com&#10;https://app.example.com"></textarea>
+        <div class="tool-chips" style="margin-top:.7rem">
+          <button class="chip" onclick="importNucleiTargets('subdomains')">Import live subdomains</button>
+          <button class="chip" onclick="importNucleiTargets('nmap')">Import Nmap web services</button>
+          <button class="chip" onclick="importNucleiTargets('vhosts')">Import discovered virtual hosts</button>
+        </div>
+        <label class="checkbox-row" style="margin-top:1rem"><input type="checkbox" id="nuclei-authorized"> I confirm that I have authorization to assess these targets.</label>
+        <div class="input-row" style="margin-top:1rem;flex-wrap:wrap">
+          <button class="btn-primary" id="start-nuclei-btn" onclick="startNucleiScan('full')"><span class="btn-icon">▶</span><span class="btn-text">START FULL AUTOMATED ASSESSMENT</span></button>
+          <button class="btn-stop" id="stop-nuclei-btn" onclick="stopScan('nuclei')" style="display:none"><span class="btn-icon">■</span> Stop</button>
+        </div>
+      </div>
+      <div class="card input-card">
+        <div class="results-header"><h2 class="results-title">Individual Assessment Profiles</h2><span class="module-subtitle">Bounded defaults: 5 req/s · 5 workers · 8s timeout · 900s overall</span></div>
+        <div class="input-row" style="flex-wrap:wrap">
+          <button class="btn-secondary" onclick="startNucleiScan('basic')">Basic Security Checks</button>
+          <button class="btn-secondary" onclick="startNucleiScan('cve')">CVE Assessment</button>
+          <button class="btn-secondary" onclick="startNucleiScan('web_quick')">Quick Web Assessment</button>
+          <button class="btn-secondary" onclick="startNucleiScan('web')">Standard Web Assessment</button>
+          <button class="btn-secondary" onclick="startNucleiScan('web_thorough')">Thorough Web Assessment</button>
+          <button class="btn-secondary" onclick="startNucleiScan('custom')">Custom Templates</button>
+        </div>
+      </div>
+      <div class="card terminal-card" id="nuclei-terminal-card" style="display:none"><div class="terminal-header"><div class="terminal-dots"><span class="dot dot-red"></span><span class="dot dot-yellow"></span><span class="dot dot-green"></span></div><span class="terminal-title">nuclei — assessment</span><button class="btn-icon-only" onclick="clearTerminal('nuclei-terminal')">⌫</button></div><div class="terminal-body" id="nuclei-terminal"></div></div>
+      <div class="card results-card" id="nuclei-summary-card" style="display:none"><div class="results-header"><h2 class="results-title">Assessment Summary</h2></div><div id="nuclei-summary"></div></div>
+      <div class="card results-card" id="nuclei-findings-card" style="display:none"><div class="results-header"><h2 class="results-title">Vulnerability Findings</h2></div><div id="nuclei-findings"></div></div>
+      <div class="card results-card"><div class="results-header"><h2 class="results-title">Custom Template Manager</h2></div><p class="module-subtitle">Uploaded templates are untrusted until reviewed, validated, approved and enabled. Approval is bound to the exact SHA-256 hash.</p><div id="nuclei-template-status" class="module-subtitle">Checking official template provenance…</div><div class="input-row"><input type="file" id="nuclei-template-file" accept=".yaml,.yml"><button class="btn-secondary" onclick="uploadNucleiTemplate()">Upload Template</button><button class="btn-secondary" onclick="loadNucleiTemplates()">Refresh Catalog</button></div><div id="nuclei-template-list" style="margin-top:1rem"></div></div>
     </section>
 
     <!-- ══════════════════════════════════ -->
@@ -635,6 +900,64 @@
 
   <!-- ── TOAST NOTIFICATIONS ── -->
   <div class="toast-container" id="toast-container"></div>
+
+
+  <!-- ── HOSTSCAN CONFIRMATION MODAL ── -->
+  <div id="hostscan-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.75);z-index:9999;display:none;align-items:center;justify-content:center;">
+    <div style="background:var(--bg-card);border:1px solid rgba(255,68,102,0.4);border-radius:12px;padding:2rem;max-width:520px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.6);">
+      <h2 style="color:var(--orange);font-size:1.1rem;margin:0 0 1.2rem 0;font-family:var(--mono);">⚠ Unverified Hostname</h2>
+      <div id="hostscan-modal-body" style="font-size:0.85rem;color:var(--text-secondary);line-height:1.7;margin-bottom:1.4rem;"></div>
+      <p style="font-size:0.8rem;color:var(--text-dim);margin-bottom:1.2rem;">
+        This hostname was discovered from certificate or DNS information but could not be verified
+        using forward DNS. The scan will connect directly to the original IP while using this
+        hostname for the HTTP Host header and TLS SNI.
+      </p>
+      <div style="display:flex;gap:0.8rem;justify-content:flex-end;">
+        <button class="btn-secondary" onclick="closeHostscanModal()" style="min-width:90px;">Cancel</button>
+        <button class="btn-primary" id="hostscan-modal-confirm-btn"
+          onclick="confirmUnverifiedHostscan()"
+          style="background:linear-gradient(135deg,#ff4466,#c22e48);box-shadow:0 4px 15px rgba(255,68,102,0.25);min-width:200px;">
+          <span class="btn-icon">▶</span>
+          <span class="btn-text">Accept and Run Directory Scan</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── HOSTSCAN CONFIG MODAL ── -->
+  <div id="hostscan-config-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.75);z-index:9999;align-items:center;justify-content:center;">
+    <div style="background:var(--bg-card);border:1px solid rgba(0,212,255,0.3);border-radius:12px;padding:2rem;max-width:540px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.6);">
+      <h2 style="color:var(--cyan);font-size:1.1rem;margin:0 0 1.2rem 0;font-family:var(--mono);">📂 Run Directory Scan</h2>
+      <div id="hostscan-config-summary" style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:1.2rem;background:rgba(0,0,0,0.3);border-radius:8px;padding:1rem;font-family:var(--mono);line-height:1.7;"></div>
+
+      <label class="input-label">PROTOCOL</label>
+      <div style="display:flex;gap:0.6rem;margin-bottom:1rem;">
+        <button id="hs-proto-https" class="btn-secondary" style="flex:1;"
+          onclick="selectHostscanProto('https')">https://</button>
+        <button id="hs-proto-http" class="btn-secondary" style="flex:1;opacity:0.5;"
+          onclick="selectHostscanProto('http')">http://</button>
+      </div>
+
+      <label class="input-label" for="hs-port-input">PORT</label>
+      <div class="input-row" style="margin-bottom:1.2rem;">
+        <div class="input-wrapper" style="flex:1;">
+          <span class="input-prefix">:</span>
+          <input type="number" id="hs-port-input" class="domain-input"
+            placeholder="443" min="1" max="65535" />
+        </div>
+      </div>
+
+      <div style="display:flex;gap:0.8rem;justify-content:flex-end;">
+        <button class="btn-secondary" onclick="closeHostscanConfigModal()">Cancel</button>
+        <button class="btn-primary" id="hostscan-config-start-btn"
+          onclick="launchHostscan()"
+          style="background:linear-gradient(135deg,#00d4ff,#0090b3);box-shadow:0 4px 15px rgba(0,212,255,0.25);">
+          <span class="btn-icon">▶</span>
+          <span class="btn-text">Start Scan</span>
+        </button>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/js/state_domains.js"></script>
   <script src="/static/js/app.js"></script>

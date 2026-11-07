@@ -1,0 +1,26 @@
+app.js:105: setTimeout(() => t.remove(), 3500);
+app.js:146: if (el) el.innerHTML = '';
+app.js:159: state[timerKey] = setInterval(() => {
+app.js:478: tbody.innerHTML = '';
+app.js:482: tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-dim);padding:1.5rem;font-family:var(--mono);font-size:0.78rem;">No results</td></tr>`;
+app.js:490: tr.innerHTML = `
+app.js:537: tbody.innerHTML = '';
+app.js:548: tr.innerHTML = `
+app.js:581: list.innerHTML = '<div class="history-empty">No scans yet</div>';
+app.js:584: list.innerHTML = sessions.map(s => {
+app.js:628: document.getElementById('sub-terminal').innerHTML = '';
+app.js:643: document.getElementById('dir-terminal').innerHTML = '';
+app.js:658: document.getElementById('common-terminal').innerHTML = '';
+app.js:672: document.getElementById('gitdump-terminal').innerHTML = '';
+app.js:939: tbody.innerHTML = '';
+app.js:954: tr.innerHTML = `
+app.js:1048: container.innerHTML = '';
+app.js:1056: div.innerHTML = `
+app.js:1066: container.innerHTML = '<span style="color:var(--text-muted);font-size:0.8rem;padding:0.5rem">No matching domains found.</span>';
+app.js:1084: setTimeout(() => {
+app.js:1093: const orig = btn.innerHTML;
+app.js:1094: btn.innerHTML = '✔ Copied';
+app.js:1095: setTimeout(() => btn.innerHTML = orig, 1500);
+app.js:1264: list.innerHTML = '';
+app.js:1511: list.innerHTML = '<div class="history-empty">No scans yet</div>';
+app.js:1514: list.innerHTML = sessions.map(s => {

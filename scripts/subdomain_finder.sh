@@ -34,9 +34,9 @@ else
     echo "[!] Assetfinder not found. Skipping."
 fi
 
-# 3. Amass (Passive mode with interactive-block)
+# 3. Amass (Passive mode — 120s timeout to prevent Docker hang)
 if command -v amass &> /dev/null; then
-    amass enum -passive -d "$DOMAIN" -silent </dev/null > "$OUTPUT_DIR/amass.txt" 2>/dev/null &
+    timeout 120 amass enum -passive -d "$DOMAIN" -silent </dev/null > "$OUTPUT_DIR/amass.txt" 2>/dev/null &
 else
     echo "[!] Amass not found. Skipping."
 fi
@@ -55,7 +55,7 @@ fi
 # 5. GitHub Search
 if command -v github-subdomains &> /dev/null; then
     if [ -n "$GITHUB_TOKEN" ]; then
-        github-subdomains -d "$DOMAIN" -t "$GITHUB_TOKEN" -raw > "$OUTPUT_DIR/github.txt" &
+        github-subdomains -d "$DOMAIN" -o "$OUTPUT_DIR/github.txt" 2>/dev/null &
     else
         echo "[!] github-subdomains found, but GITHUB_TOKEN variable is empty. Skipping."
     fi
@@ -86,17 +86,19 @@ echo "[+] Total unique subdomains found: $TOTAL_FOUND"
 
 
 # -------------------------------------------------------------------
-# Step 4: Resolve Alive Domains via ProjectDiscovery httpx
-# -------------------------------------------------------------------
-if [ -f "$HOME/go/bin/httpx" ]; then
+if command -v httpx &> /dev/null; then
     # Dynamically calculate threads based on CPU cores to adapt to any PC
     CORES=$(nproc 2>/dev/null || echo 4)
-    THREADS=$((CORES * 15))
-    if [ "$THREADS" -gt 250 ]; then THREADS=250; fi
+    # Apply thread multiplier from env, default 15
+    MULTIPLIER=${THREAD_MULTIPLIER:-15}
+    THREADS=$((CORES * MULTIPLIER))
+    MAX=${MAX_THREADS:-250}
+    
+    if [ "$THREADS" -gt "$MAX" ]; then THREADS=$MAX; fi
     if [ "$THREADS" -lt 50 ]; then THREADS=50; fi
     echo "[*] Hardware Auto-Tuning: $CORES CPU cores detected. Scaling httpx to $THREADS concurrent threads..."
     
-    cat "$OUTPUT_DIR/all_subdomains.txt" | "$HOME/go/bin/httpx" -t "$THREADS" -rl 300 -timeout 3 -retries 1 -silent -o "$OUTPUT_DIR/alive_subdomains.txt"
+    cat "$OUTPUT_DIR/all_subdomains.txt" | httpx -t "$THREADS" -rl 300 -timeout "${HTTP_TIMEOUT:-3}" -retries 1 -silent -o "$OUTPUT_DIR/alive_subdomains.txt"
     
     if [ -s "$OUTPUT_DIR/alive_subdomains.txt" ]; then
         "$(dirname "$0")/dedup.py" < "$OUTPUT_DIR/alive_subdomains.txt" > "$OUTPUT_DIR/alive_subdomains_tmp.txt"
@@ -108,10 +110,10 @@ if [ -f "$HOME/go/bin/httpx" ]; then
         echo "[!] Live check execution completed but no active hosts responded."
     fi
 else
-    echo "[!] ProjectDiscovery httpx binary not found at ~/go/bin/httpx. Using native fallback loop..."
+    echo "[!] httpx binary not found in PATH. Using native fallback loop..."
     rm -f "$OUTPUT_DIR/alive_subdomains.txt"
     while read -r sub; do
-        if curl -s -o /dev/null --connect-timeout 2 -w "%{http_code}" "http://$sub" | grep -E "^(200|301|302|403|404)" > /dev/null; then
+        if curl -s -o /dev/null --connect-timeout "${CONNECT_TIMEOUT:-2}" -w "%{http_code}" "http://$sub" | grep -E "^(200|301|302|403|404)" > /dev/null; then
             echo "http://$sub" >> "$OUTPUT_DIR/alive_subdomains.txt"
         fi
     done < "$OUTPUT_DIR/all_subdomains.txt"
