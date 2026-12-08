@@ -617,7 +617,16 @@
             </div>
           </div>
 
-          <div class="target-chips-label">WORDLIST: common.txt (4750 entries)</div>
+          <div style="margin-top:1.2rem">
+            <label class="input-label">WORDLIST PROFILES</label>
+            <div id="common-wordlist-profiles" class="tool-chips" aria-live="polite">
+              <label class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">
+                <input type="checkbox" value="common" checked> Common directories (4750)
+              </label>
+            </div>
+            <div class="target-chips-label" id="common-wordlist-summary">Loading installed profiles…</div>
+          </div>
+          <div class="target-chips-label">DEFAULT WORDLIST: common.txt (4750 entries)</div>
           <div class="tool-chips">
             <span class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">/admin</span>
             <span class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">/login</span>
