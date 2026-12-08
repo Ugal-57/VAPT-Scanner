@@ -891,6 +891,42 @@ function switchDirSubTab(tab) {
 }
 
 // ─── Start Common Dir Scan ────────────────────────────────
+let commonWordlistProfiles = [{ id: 'common', display_name: 'Common directories', entry_count: 4750 }];
+
+function renderCommonWordlistProfiles(profiles) {
+  const container = document.getElementById('common-wordlist-profiles');
+  const summary = document.getElementById('common-wordlist-summary');
+  if (!container || !summary) return;
+  commonWordlistProfiles = profiles.filter(profile => profile.installed && profile.enabled);
+  if (!commonWordlistProfiles.some(profile => profile.id === 'common')) {
+    commonWordlistProfiles.unshift({ id: 'common', display_name: 'Common directories', entry_count: 4750 });
+  }
+  container.replaceChildren();
+  commonWordlistProfiles.forEach(profile => {
+    const label = document.createElement('label');
+    label.className = 'chip';
+    label.style.cssText = 'color:var(--cyan);border-color:rgba(0,212,255,0.3)';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox'; checkbox.value = profile.id; checkbox.checked = profile.id === 'common';
+    checkbox.title = `${profile.category}: ${profile.description}`;
+    label.append(checkbox, document.createTextNode(` ${profile.display_name} — ${profile.category}: ${profile.description} (${profile.entry_count})`));
+    container.append(label);
+  });
+  summary.textContent = 'Select one or more installed profiles. The built-in common profile remains selected by default.';
+}
+
+function loadCommonWordlistProfiles() {
+  fetch('/api/wordlists/profiles')
+    .then(response => response.ok ? response.json() : Promise.reject(new Error('profile list unavailable')))
+    .then(payload => renderCommonWordlistProfiles(payload.profiles || []))
+    .catch(() => {
+      const summary = document.getElementById('common-wordlist-summary');
+      if (summary) summary.textContent = 'Using the built-in common profile.';
+    });
+}
+
+document.addEventListener('DOMContentLoaded', loadCommonWordlistProfiles);
+
 function startCommonDirScan() {
   let targetUrl = '';
   let aliveFile = '';
@@ -917,6 +953,12 @@ function startCommonDirScan() {
     try { domain = new URL(targetUrl).hostname; } catch(e) {}
   }
 
+  const wordlistProfiles = Array.from(document.querySelectorAll('#common-wordlist-profiles input:checked'))
+    .map(input => input.value);
+  if (!wordlistProfiles.length) { toast('Select at least one wordlist profile', true); return; }
+  const selectedProfileMetadata = commonWordlistProfiles.filter(profile => wordlistProfiles.includes(profile.id));
+  const selectedEntries = selectedProfileMetadata.reduce((total, profile) => total + profile.entry_count, 0);
+
   // Reset UI
   clearTerminal('common-terminal');
   document.getElementById('common-terminal-card').style.display = 'block';
@@ -925,7 +967,7 @@ function startCommonDirScan() {
   document.getElementById('common-stat-scanned').textContent = '0';
   document.getElementById('common-stat-found').textContent = '0';
   document.getElementById('common-stat-elapsed').textContent = '0s';
-  document.getElementById('common-terminal-title').textContent = `bash — common_dir_scan.sh (4750 paths)`;
+  document.getElementById('common-terminal-title').textContent = `bash — common_dir_scan.sh (${selectedEntries} source entries)`;
   document.getElementById('dir-badge').textContent = 'RUNNING';
   document.getElementById('dir-badge').className = 'module-badge module-badge--running';
   document.getElementById('start-common-btn').disabled = true;
@@ -933,12 +975,12 @@ function startCommonDirScan() {
 
   startElapsed('commonElapsedTimer', 'common-stat-elapsed');
   termAppend('common-terminal', `[*] Target: ${targetUrl || aliveFile}`);
-  termAppend('common-terminal', `[*] Wordlist: common.txt (4750 entries) — reporting 200 OK only`);
+  termAppend('common-terminal', `[*] Wordlist profiles: ${wordlistProfiles.join(', ')} (${selectedEntries} source entries) — reporting 200 OK only`);
 
   fetch('/api/scan/common-dirs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: targetUrl, domain: domain, alive_file: aliveFile })
+    body: JSON.stringify({ url: targetUrl, domain: domain, alive_file: aliveFile, wordlist_profiles: wordlistProfiles })
   })
   .then(r => r.json())
   .then(data => {

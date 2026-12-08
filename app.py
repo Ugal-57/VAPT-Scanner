@@ -93,6 +93,272 @@ SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
+# Directory Scanner wordlists are registry-managed.  Profile paths are always
+# relative to this root; browser/API callers never provide filesystem paths.
+WORDLIST_ROOT = os.path.join(BASE_DIR, "scripts")
+WORDLIST_MANIFEST = os.path.join(WORDLIST_ROOT, "wordlist_profiles.json")
+# Optional profiles live on the existing persistent Docker mount.  The local
+# checkout uses data/wordlists; the container mount point is /app/wordlists.
+_container_wordlist_root = os.path.join(BASE_DIR, "wordlists")
+OPTIONAL_WORDLIST_ROOT = os.environ.get(
+    "WORDLIST_OPTIONAL_ROOT",
+    _container_wordlist_root if os.path.isdir(_container_wordlist_root)
+    else os.path.join(BASE_DIR, "data", "wordlists"),
+)
+DEFAULT_WORDLIST_PROFILE_IDS = ("common",)
+
+
+def _bounded_int_env(name, default, minimum, maximum):
+    try:
+        return min(max(int(os.environ.get(name, default)), minimum), maximum)
+    except (TypeError, ValueError):
+        return default
+
+
+WORDLIST_MAX_FILE_BYTES = _bounded_int_env("WORDLIST_MAX_FILE_BYTES", 5 * 1024 * 1024, 1, 100 * 1024 * 1024)
+WORDLIST_MAX_COMBINED_BYTES = _bounded_int_env("WORDLIST_MAX_COMBINED_BYTES", 10 * 1024 * 1024, 1, 500 * 1024 * 1024)
+WORDLIST_MAX_ENTRIES = _bounded_int_env("WORDLIST_MAX_ENTRIES", 100000, 1, 1000000)
+
+
+def _wordlist_error(message):
+    """Keep wordlist failures safe to return from API and worker code."""
+    return None, message
+
+
+def _load_wordlist_manifest():
+    """Load and minimally validate the registry manifest without exposing paths."""
+    try:
+        with open(WORDLIST_MANIFEST, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return _wordlist_error(f"wordlist registry unavailable: {type(exc).__name__}")
+    if not isinstance(manifest, dict):
+        return _wordlist_error("wordlist registry has an invalid profiles list")
+    version = manifest.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return _wordlist_error("wordlist registry has an invalid version")
+    if version != 1:
+        return _wordlist_error("wordlist registry has an unsupported version")
+    if not isinstance(manifest.get("profiles"), list):
+        return _wordlist_error("wordlist registry has an invalid profiles list")
+
+    profiles = {}
+    required = {"id", "display_name", "description", "category", "path", "source", "sha256", "entry_count", "enabled"}
+    for profile in manifest["profiles"]:
+        if not isinstance(profile, dict) or not required.issubset(profile):
+            return _wordlist_error("wordlist registry contains an invalid profile")
+        profile_id = profile["id"]
+        if not isinstance(profile_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", profile_id):
+            return _wordlist_error("wordlist registry contains an invalid profile id")
+        if profile_id in profiles:
+            return _wordlist_error("wordlist registry contains duplicate profile ids")
+        string_metadata = ("display_name", "description", "category", "path", "source", "sha256")
+        if (not all(isinstance(profile[field], str) and profile[field] for field in string_metadata)
+                or not isinstance(profile["enabled"], bool)
+                or isinstance(profile["entry_count"], bool)
+                or not isinstance(profile["entry_count"], int)
+                or profile["entry_count"] < 0):
+            return _wordlist_error("wordlist registry contains invalid profile metadata")
+        storage = profile.get("storage", "builtin")
+        installation = profile.get("installation", "built-in" if storage == "builtin" else "installed")
+        if storage not in {"builtin", "optional"} or installation not in {"built-in", "installed", "unavailable"}:
+            return _wordlist_error("wordlist registry contains invalid installation metadata")
+        if storage == "builtin" and installation != "built-in":
+            return _wordlist_error("wordlist registry contains invalid installation metadata")
+        if storage == "optional" and installation == "built-in":
+            return _wordlist_error("wordlist registry contains invalid installation metadata")
+        if "\x00" in profile["path"] or not re.fullmatch(r"[a-fA-F0-9]{64}", profile["sha256"]):
+            return _wordlist_error("wordlist registry contains an invalid profile path or integrity hash")
+        normalized = dict(profile)
+        normalized["storage"] = storage
+        normalized["installation"] = installation
+        profiles[profile_id] = normalized
+    return profiles, ""
+
+
+def _inspect_registered_wordlist(profile):
+    """Resolve one manifest profile to a regular text file under the managed root."""
+    relative_path = profile.get("path")
+    if not isinstance(relative_path, str) or not relative_path or "\x00" in relative_path:
+        return _wordlist_error("wordlist profile has an invalid path")
+    try:
+        root_path = WORDLIST_ROOT if profile.get("storage") == "builtin" else OPTIONAL_WORDLIST_ROOT
+        root = Path(root_path).resolve(strict=True)
+        relative = Path(relative_path)
+        if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+            return _wordlist_error("wordlist profile path is not allowed")
+        unresolved_candidate = root / relative
+        if unresolved_candidate.is_symlink():
+            return _wordlist_error("wordlist profile symlink escapes or is not allowed")
+        candidate = unresolved_candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return _wordlist_error("wordlist file is missing")
+    if candidate == root or root not in candidate.parents:
+        return _wordlist_error("wordlist profile escapes the managed root")
+    if not candidate.is_file():
+        return _wordlist_error("wordlist profile is not a regular file")
+    if candidate.suffix.lower() != ".txt":
+        return _wordlist_error("wordlist profile is not a text file")
+    try:
+        size = candidate.stat().st_size
+        if size > WORDLIST_MAX_FILE_BYTES:
+            return _wordlist_error("wordlist file exceeds the configured size limit")
+    except OSError:
+        return _wordlist_error("wordlist file is unavailable")
+    return {"profile": profile, "path": str(candidate), "size": size}, ""
+
+
+def _validate_wordlist_content(item):
+    """Verify text, SHA-256 and declared non-empty entry count without loading it all."""
+    profile = item["profile"]
+    try:
+        hasher = hashlib.sha256()
+        with open(item["path"], "rb") as fh:
+            while chunk := fh.read(65536):
+                if b"\x00" in chunk:
+                    return _wordlist_error("wordlist file is not text")
+                hasher.update(chunk)
+        entry_count = 0
+        with open(item["path"], encoding="utf-8", newline=None) as fh:
+            for line in fh:
+                if line.strip():
+                    entry_count += 1
+        if not hmac.compare_digest(hasher.hexdigest(), profile["sha256"].lower()):
+            return _wordlist_error("wordlist integrity check failed")
+        if entry_count != profile["entry_count"]:
+            return _wordlist_error("wordlist entry count does not match registry metadata")
+    except (OSError, UnicodeDecodeError):
+        return _wordlist_error("wordlist file is not valid UTF-8 text")
+    return item, ""
+
+
+def resolve_wordlist_profiles(profile_ids=None):
+    """Resolve enabled allowlisted profile IDs; no raw path input is accepted."""
+    if profile_ids is None or profile_ids == []:
+        profile_ids = list(DEFAULT_WORDLIST_PROFILE_IDS)
+    if not isinstance(profile_ids, list) or not all(isinstance(item, str) for item in profile_ids):
+        return _wordlist_error("wordlist_profiles must be a list of profile IDs")
+    if not profile_ids:
+        profile_ids = list(DEFAULT_WORDLIST_PROFILE_IDS)
+    if len(profile_ids) > 32:
+        return _wordlist_error("too many wordlist profiles requested")
+
+    profiles, error = _load_wordlist_manifest()
+    if error:
+        return None, error
+    inspected = []
+    seen_ids = set()
+    for profile_id in profile_ids:
+        if profile_id in seen_ids:
+            continue
+        seen_ids.add(profile_id)
+        profile = profiles.get(profile_id)
+        if not profile:
+            return _wordlist_error(f"unknown wordlist profile: {profile_id}")
+        if profile["installation"] != "installed" and profile["installation"] != "built-in":
+            return _wordlist_error(f"wordlist profile is unavailable: {profile_id}")
+        if not profile["enabled"]:
+            return _wordlist_error(f"wordlist profile is disabled: {profile_id}")
+        item, error = _inspect_registered_wordlist(profile)
+        if error:
+            return None, error
+        inspected.append(item)
+    combined_size = sum(item["size"] for item in inspected)
+    if combined_size > WORDLIST_MAX_COMBINED_BYTES:
+        return _wordlist_error("selected wordlists exceed the configured combined size limit")
+    resolved = []
+    for item in inspected:
+        item, error = _validate_wordlist_content(item)
+        if error:
+            return None, error
+        resolved.append(item)
+    return resolved, ""
+
+
+def public_wordlist_profile(profile):
+    """Return profile metadata suitable for API responses; omit filesystem paths."""
+    return {
+        "id": profile["id"],
+        "display_name": profile["display_name"],
+        "description": profile["description"],
+        "category": profile["category"],
+        "source": profile["source"],
+        "sha256": profile.get("sha256", ""),
+        "entry_count": profile["entry_count"],
+        "enabled": profile["enabled"],
+        "installation": profile["installation"],
+        "installed": profile["installation"] in {"built-in", "installed"},
+    }
+
+
+def merge_wordlist_profiles(profile_ids, output_dir):
+    """Create a deterministic, de-duplicated job-local wordlist from registry IDs."""
+    resolved, error = resolve_wordlist_profiles(profile_ids)
+    if error:
+        return None, error
+    output_created = False
+    merge_completed = False
+    try:
+        output_root = Path(output_dir).resolve(strict=True)
+        if not output_root.is_dir():
+            return _wordlist_error("job wordlist output directory is unavailable")
+        output_path = output_root / "merged_wordlist.txt"
+        if not is_safe_path(str(output_root), str(output_path)):
+            return _wordlist_error("job wordlist output path is unsafe")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        output_fd = os.open(str(output_path), flags, 0o600)
+        output_created = True
+        os.fchmod(output_fd, 0o600)
+        output_file = os.fdopen(output_fd, "w", encoding="utf-8", newline="\n")
+        total_output_bytes = 0
+        entry_count = 0
+        seen_entries = set()
+        contributors = []
+        try:
+            for item in resolved:
+                # Revalidate before use so a modified registry file cannot be
+                # silently consumed after initial profile resolution.
+                _validated, validation_error = _validate_wordlist_content(item)
+                if validation_error:
+                    return None, validation_error
+                added = 0
+                with open(item["path"], encoding="utf-8", newline=None) as wordlist_file:
+                    for line in wordlist_file:
+                        entry = line.strip()
+                        if not entry or entry in seen_entries:
+                            continue
+                        if entry_count >= WORDLIST_MAX_ENTRIES:
+                            return _wordlist_error("merged wordlist exceeds the configured entry limit")
+                        encoded_entry = (entry + "\n").encode("utf-8")
+                        if total_output_bytes + len(encoded_entry) > WORDLIST_MAX_FILE_BYTES:
+                            return _wordlist_error("merged wordlist exceeds the configured size limit")
+                        if total_output_bytes + len(encoded_entry) > WORDLIST_MAX_COMBINED_BYTES:
+                            return _wordlist_error("merged wordlist exceeds the configured combined size limit")
+                        seen_entries.add(entry)
+                        output_file.write(entry + "\n")
+                        total_output_bytes += len(encoded_entry)
+                        entry_count += 1
+                        added += 1
+                contributors.append({"id": item["profile"]["id"], "entry_count": added})
+        finally:
+            output_file.close()
+        if not entry_count:
+            return _wordlist_error("merged wordlist contains no entries")
+        merge_completed = True
+    except (OSError, UnicodeDecodeError) as exc:
+        return _wordlist_error(f"could not create job wordlist: {type(exc).__name__}")
+    finally:
+        # A failed merge must not leave a partial list for a later job to use.
+        # It is safe to unlink because O_EXCL proves this invocation created it.
+        if output_created and not merge_completed:
+            try:
+                os.unlink(output_path)
+            except OSError:
+                pass
+    return {"path": str(output_path), "entry_count": entry_count, "profiles": contributors}, ""
+
 # --- Validation ---
 def is_valid_domain(domain):
     if not domain or len(domain) > 253:
@@ -847,13 +1113,13 @@ def _parse_ffuf_json_file(path):
     return findings, ""
 
 
-def run_common_dirscan_script(job_id, target_url, domain, alive_file=None):
+def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordlist_profiles=None):
     """Run common_dir_scan.sh against a single target URL or a list of alive subdomains."""
     set_job_status(job_id, "running")
     script = os.path.join(SCRIPTS_DIR, "common_dir_scan.sh")
-    wordlist = os.path.join(SCRIPTS_DIR, "common.txt")
-
-    scan_id = f"commondir_{domain}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    # Include the job UUID so each merged list is isolated even for identical
+    # targets started in the same second.
+    scan_id = f"commondir_{domain}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id}"
     scan_dir = os.path.join(RESULTS_DIR, scan_id)
     if not is_safe_path(RESULTS_DIR, scan_dir):
         append_line(job_id, "[ERROR] Path traversal detected.")
@@ -862,6 +1128,15 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None):
     os.makedirs(scan_dir, exist_ok=True)
     output_file = os.path.join(scan_dir, "common_dirs_found.txt")
     output_json = os.path.join(scan_dir, "ffuf_results.json")
+
+    merged_wordlist, merge_error = merge_wordlist_profiles(wordlist_profiles, scan_dir)
+    if merge_error:
+        append_line(job_id, f"[ERROR] Wordlist preparation failed: {merge_error}")
+        set_job_status(job_id, "failed")
+        return
+    wordlist = merged_wordlist["path"]
+    append_line(job_id, "[*] Wordlist profiles: " + ", ".join(item["id"] for item in merged_wordlist["profiles"]))
+    append_line(job_id, f"[*] Merged wordlist entries: {merged_wordlist['entry_count']}")
 
     if alive_file and os.path.exists(alive_file):
         target_file = alive_file
@@ -914,6 +1189,8 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None):
             "output_json": output_json if os.path.isfile(output_json) else None,
             "findings": findings,
             "total_findings": len(findings),
+            "wordlist_profiles": merged_wordlist["profiles"],
+            "wordlist_entry_count": merged_wordlist["entry_count"],
         }
 
         if final_job_status == "stopped":
@@ -3367,6 +3644,15 @@ def download_file():
     return send_file(abs_path, as_attachment=True)
 
 
+@app.route("/api/wordlists/profiles", methods=["GET"])
+def list_wordlist_profiles():
+    """List registry metadata without disclosing server filesystem paths."""
+    profiles, error = _load_wordlist_manifest()
+    if error:
+        return jsonify({"error": error}), 500
+    return jsonify({"profiles": [public_wordlist_profile(profile) for profile in profiles.values()]})
+
+
 @app.route("/api/results/subdomains/<domain>")
 def get_subdomain_results(domain):
     """Return alive subdomains list for a given domain."""
@@ -3480,10 +3766,28 @@ def gitdump_preview():
 
 @app.route("/api/scan/common-dirs", methods=["POST"])
 def start_common_dir_scan():
-    data = request.get_json()
-    target_url = (data or {}).get("url", "").strip()
-    domain = (data or {}).get("domain", "unknown").strip()
-    alive_file = (data or {}).get("alive_file", "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "request body must be a JSON object"}), 400
+    if not isinstance(data.get("url", ""), str):
+        return jsonify({"error": "url must be a string"}), 400
+    if not isinstance(data.get("domain", "unknown"), str):
+        return jsonify({"error": "domain must be a string"}), 400
+    if not isinstance(data.get("alive_file", ""), str):
+        return jsonify({"error": "alive_file must be a string"}), 400
+
+    target_url = data.get("url", "").strip()
+    domain = data.get("domain", "unknown").strip()
+    alive_file = data.get("alive_file", "").strip()
+    wordlist_profiles = data.get("wordlist_profiles")
+
+    # Raw filesystem paths are intentionally unsupported.  Only IDs from the
+    # server-owned registry can select a wordlist.
+    if "wordlist_path" in data or "wordlist" in data:
+        return jsonify({"error": "wordlists must be selected by registered profile ID"}), 400
+    _resolved_profiles, profile_error = resolve_wordlist_profiles(wordlist_profiles)
+    if profile_error:
+        return jsonify({"error": profile_error}), 400
 
     if not target_url and not alive_file:
         return jsonify({"error": "url or alive_file is required"}), 400
@@ -3502,7 +3806,7 @@ def start_common_dir_scan():
     job_id = new_job("commondir", domain, target_type=target_type)
     if not job_id:
         return jsonify({"error": "Scanner is busy. Please try again later."}), 429
-    scan_executor.submit(run_common_dirscan_script, job_id, target_url, domain, alive_file)
+    scan_executor.submit(run_common_dirscan_script, job_id, target_url, domain, alive_file, wordlist_profiles)
     return jsonify({"job_id": job_id, "domain": domain})
 
 

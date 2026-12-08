@@ -21,7 +21,7 @@ All security tools are pre-compiled and bundled inside the Docker image. No loca
 | **Subdomain Enumeration** | Passive recon using Subfinder, Assetfinder, Amass, Chaos, github-subdomains, CertSpotter, Anubis |
 | **Alive Host Discovery** | HTTP/HTTPS probe via httpx with hardware-scaled threading |
 | **Directory Scanning** | FFUF-based fuzzing against a custom wordlist on alive hosts |
-| **Common Directory Scanning** | Automated scan for high-value paths using a built-in wordlist |
+| **Common Directory Scanning** | Automated scan for high-value paths using built-in and optional SecLists profiles |
 | **Sensitive File Detection** | Discovery of exposed files (config, backups, credentials) |
 | **Git Exposure / Git-Dumper** | Detect and dump exposed `.git` repositories (requires explicit per-target authorization) |
 | **Nmap / NSE Integration** | Authenticated IP-target TCP connect scanning, service detection, controlled NSE profiles, and XML-backed results |
@@ -274,8 +274,8 @@ All scan results are stored on your host machine in the `./data/` folder:
 | `data/results/` | Raw subdomain and scan output |
 | `data/reports/` | Git dumps and extracted files |
 | `data/logs/` | Application logs |
-| `data/uploads/` | Uploaded wordlists and files |
-| `data/wordlists/` | Custom wordlists (drop `.txt` files here) |
+| `data/uploads/` | Reserved for future uploaded artifacts |
+| `data/wordlists/` | Persistent wordlist storage reserved for future registry-managed profiles |
 
 These directories persist across container restarts and rebuilds.
 
@@ -367,14 +367,57 @@ docker compose logs -f
 5. Optionally pass alive hosts directly to the Directory Scanner
 
 ### 2. Directory Scanning (FFUF)
-1. Provide a URL or upload a list of alive hosts
-2. Optionally supply a custom wordlist (drop in `data/wordlists/`)
-3. Click **Start Scan**
+1. Provide a URL or an existing alive-host list
+2. Click **Start Scan**
 
 ### 3. Common Directory Scanning
 1. Enter a target URL or pass alive hosts from subdomain scan
-2. Uses the built-in `scripts/common.txt` wordlist
+2. Uses the built-in, registry-verified `scripts/common.txt` profile
 3. Click **Start Scan**
+
+### Wordlist Registry and local SecLists profiles
+
+The Directory Scanner resolves only server-owned profile IDs from
+`scripts/wordlist_profiles.json`; browser/API callers cannot submit filesystem
+paths. The built-in `common` profile remains the default and is immutable at
+`scripts/common.txt` (4,750 entries). Optional profiles are stored persistently
+in `data/wordlists/`, mounted in Docker as `/app/wordlists`.
+
+On Kali, import the approved local web-content lists without downloading or
+cloning SecLists:
+
+```bash
+python3 scripts/import_seclists.py --dry-run
+python3 scripts/import_seclists.py
+sha256sum data/wordlists/*
+```
+
+The importer reads only `/usr/share/seclists/Discovery/Web-Content/`, validates
+regular UTF-8 source files, copies only the approved files, and atomically
+updates the registry. It does not alter `/usr/share/seclists/`, overwrite a
+different existing destination, or remove operator-managed wordlists. Re-run it
+after a local SecLists update to verify the installed copies; use `--source-dir`,
+`--destination-dir`, and `--manifest` only for controlled administrative/test
+workflows.
+
+Imported profile IDs are `raft-small-directories`, `raft-small-files`,
+`common-api-endpoints`, `raft-medium-directories`, `raft-medium-files`,
+`raft-large-directories`, `raft-large-files`,
+`raft-small-directories-lowercase`, and `raft-small-files-lowercase`.
+The Common Directory Scan UI fetches installed profile metadata and permits
+multiple selections; unavailable profiles cannot be selected. The API validates
+each selected ID, rejects traversal and raw paths, rejects symlinks, checks the
+registered SHA-256 and entry count, and creates a private, deduplicated,
+job-specific merged file before launching FFUF.
+
+`data/wordlists/` persists across container restarts and image rebuilds through
+the existing `./data/wordlists:/app/wordlists` Docker Compose bind mount. No
+SecLists content is added to the image.
+
+SecLists is attributed to Daniel Miessler and Jason Haddix. The installed Kali
+package identifies its upstream content as licensed under Creative Commons
+Attribution-ShareAlike 3.0; retain that attribution and license notice when
+redistributing imported lists.
 
 ### 4. Git-Dumper (Manual Authorization Required)
 1. Run subdomain + directory scan first to discover `.git/HEAD` exposures
@@ -478,9 +521,9 @@ Data is stored in `./data/` on the host via Docker bind mounts:
 ├── results/      # Raw scan output (subdomain lists, FFUF findings)
 ├── reports/      # Git dumps and extracted sensitive files
 ├── logs/         # Container application logs
-├── uploads/      # User-uploaded files and wordlists
+├── uploads/      # Reserved for future uploaded artifacts
 ├── screenshots/  # Reserved for future screenshot functionality
-└── wordlists/    # Drop custom .txt wordlists here
+└── wordlists/    # Persistent storage reserved for future managed profiles
 ```
 
 These directories are **not deleted** when you run `docker compose down`. They survive container rebuilds.

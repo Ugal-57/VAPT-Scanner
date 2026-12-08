@@ -1,4 +1,6 @@
 import json
+import hashlib
+import importlib.util
 import os
 import sys
 import types
@@ -250,3 +252,352 @@ def test_ffuf_script_uses_structured_output_and_no_jq_pipeline():
     assert "jq" not in script
     assert "FFUF_THREADS_MAX" in script
     assert "cpu.max" in script
+
+
+def _profile(profile_id, path, content, **overrides):
+    profile = {
+        "id": profile_id,
+        "display_name": profile_id.title(),
+        "description": f"Test profile {profile_id}",
+        "category": "test",
+        "path": path,
+        "source": "test",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "entry_count": sum(1 for line in content.decode("utf-8").splitlines() if line.strip()),
+        "enabled": True,
+    }
+    profile.update(overrides)
+    return profile
+
+
+def _configure_wordlist_registry(monkeypatch, tmp_path, profiles):
+    root = tmp_path / "wordlists"
+    root.mkdir()
+    manifest = root / "wordlist_profiles.json"
+    manifest.write_text(json.dumps({"version": 1, "profiles": profiles}), encoding="utf-8")
+    monkeypatch.setattr(app, "WORDLIST_ROOT", str(root))
+    monkeypatch.setattr(app, "WORDLIST_MANIFEST", str(manifest))
+    return root
+
+
+def test_default_common_wordlist_profile_is_registered_and_resolves():
+    resolved, error = app.resolve_wordlist_profiles()
+    assert not error
+    assert [item["profile"]["id"] for item in resolved] == ["common"]
+    assert Path(resolved[0]["path"]).name == "common.txt"
+    assert resolved[0]["profile"]["entry_count"] == 4750
+
+
+def test_wordlist_profile_resolution_rejects_unknown_and_disabled_ids(monkeypatch, tmp_path):
+    content = b"admin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("disabled", "disabled.txt", content, enabled=False)])
+    (root / "disabled.txt").write_bytes(content)
+    assert app.resolve_wordlist_profiles(["missing"])[1] == "unknown wordlist profile: missing"
+    assert app.resolve_wordlist_profiles(["disabled"])[1] == "wordlist profile is disabled: disabled"
+
+
+def test_wordlist_resolution_rejects_missing_traversal_and_symlink_escape(monkeypatch, tmp_path):
+    content = b"admin\n"
+    profiles = [
+        _profile("missing", "missing.txt", content),
+        _profile("traversal", "../outside.txt", content),
+        _profile("escape", "escape.txt", content),
+        _profile("directory", "directory.txt", content),
+    ]
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, profiles)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(content)
+    (root / "escape.txt").symlink_to(outside)
+    (root / "directory.txt").mkdir()
+    assert "missing" in app.resolve_wordlist_profiles(["missing"])[1]
+    assert "not allowed" in app.resolve_wordlist_profiles(["traversal"])[1]
+    assert "escapes" in app.resolve_wordlist_profiles(["escape"])[1]
+    assert "regular file" in app.resolve_wordlist_profiles(["directory"])[1]
+
+
+def test_wordlist_integrity_hash_is_verified(monkeypatch, tmp_path):
+    expected = b"admin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("integrity", "integrity.txt", expected)])
+    (root / "integrity.txt").write_bytes(b"changed\n")
+    assert "integrity check failed" in app.resolve_wordlist_profiles(["integrity"])[1]
+
+
+def test_wordlist_declared_entry_count_is_verified(monkeypatch, tmp_path):
+    content = b"admin\nlogin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("count", "count.txt", content, entry_count=1)])
+    (root / "count.txt").write_bytes(content)
+    assert "entry count" in app.resolve_wordlist_profiles(["count"])[1]
+
+
+def test_wordlist_manifest_rejects_invalid_metadata_hash_and_nul_path(monkeypatch, tmp_path):
+    root = tmp_path / "wordlists"; root.mkdir()
+    manifest = root / "wordlist_profiles.json"
+    invalid_profiles = [
+        {"id": "bad", "display_name": 1, "description": "x", "category": "x", "path": "x.txt", "source": "x", "sha256": "0" * 64, "entry_count": 1, "enabled": True},
+        {"id": "bad", "display_name": "x", "description": "x", "category": "x", "path": "x.txt", "source": "x", "sha256": "invalid", "entry_count": 1, "enabled": True},
+        {"id": "bad", "display_name": "x", "description": "x", "category": "x", "path": "bad\x00.txt", "source": "x", "sha256": "0" * 64, "entry_count": 1, "enabled": True},
+    ]
+    monkeypatch.setattr(app, "WORDLIST_ROOT", str(root))
+    monkeypatch.setattr(app, "WORDLIST_MANIFEST", str(manifest))
+    for profile in invalid_profiles:
+        manifest.write_text(json.dumps({"version": 1, "profiles": [profile]}), encoding="utf-8")
+        _profiles, error = app._load_wordlist_manifest()
+        assert error
+
+
+def test_wordlist_manifest_rejects_missing_or_unsupported_version(monkeypatch, tmp_path):
+    root = tmp_path / "wordlists"; root.mkdir()
+    manifest = root / "wordlist_profiles.json"
+    monkeypatch.setattr(app, "WORDLIST_ROOT", str(root))
+    monkeypatch.setattr(app, "WORDLIST_MANIFEST", str(manifest))
+
+    manifest.write_text(json.dumps({"profiles": []}), encoding="utf-8")
+    _profiles, error = app._load_wordlist_manifest()
+    assert error == "wordlist registry has an invalid version"
+
+    manifest.write_text(json.dumps({"version": "1", "profiles": []}), encoding="utf-8")
+    _profiles, error = app._load_wordlist_manifest()
+    assert error == "wordlist registry has an invalid version"
+
+    manifest.write_text(json.dumps({"version": 2, "profiles": []}), encoding="utf-8")
+    _profiles, error = app._load_wordlist_manifest()
+    assert error == "wordlist registry has an unsupported version"
+
+
+def test_wordlist_manifest_accepts_version_1(monkeypatch, tmp_path):
+    content = b"admin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("valid", "valid.txt", content)])
+    profiles, error = app._load_wordlist_manifest()
+    assert not error
+    assert profiles["valid"]["id"] == "valid"
+
+
+def test_merge_wordlist_profiles_deduplicates_normalizes_and_orders(monkeypatch, tmp_path):
+    one = b"admin\r\nlogin\n\napi\n"
+    two = b"login\r\nbackup\nadmin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [
+        _profile("one", "one.txt", one), _profile("two", "two.txt", two),
+    ])
+    (root / "one.txt").write_bytes(one)
+    (root / "two.txt").write_bytes(two)
+    output = tmp_path / "job"; output.mkdir()
+    merged, error = app.merge_wordlist_profiles(["one", "two", "one"], str(output))
+    assert not error
+    assert Path(merged["path"]).read_text(encoding="utf-8") == "admin\nlogin\napi\nbackup\n"
+    assert merged["entry_count"] == 4
+    assert merged["profiles"] == [{"id": "one", "entry_count": 3}, {"id": "two", "entry_count": 1}]
+
+
+def test_wordlist_resolution_rejects_empty_malformed_and_non_text_files(monkeypatch, tmp_path):
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [
+        _profile("empty", "empty.txt", b""),
+        _profile("bad", "bad.txt", b"placeholder\n"),
+        _profile("binary", "binary.bin", b"entry\n"),
+    ])
+    (root / "empty.txt").write_bytes(b"")
+    (root / "bad.txt").write_bytes(b"\xff\xfe")
+    (root / "binary.bin").write_bytes(b"entry\n")
+    output = tmp_path / "job"; output.mkdir()
+    assert "no entries" in app.merge_wordlist_profiles(["empty"], str(output))[1]
+    assert "UTF-8" in app.resolve_wordlist_profiles(["bad"])[1]
+    assert "text file" in app.resolve_wordlist_profiles(["binary"])[1]
+
+
+def test_wordlist_limits_are_enforced(monkeypatch, tmp_path):
+    content = b"one\ntwo\nthree\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("limited", "limited.txt", content)])
+    (root / "limited.txt").write_bytes(content)
+    output = tmp_path / "job"; output.mkdir()
+    monkeypatch.setattr(app, "WORDLIST_MAX_ENTRIES", 2)
+    assert "entry limit" in app.merge_wordlist_profiles(["limited"], str(output))[1]
+    monkeypatch.setattr(app, "WORDLIST_MAX_ENTRIES", 10)
+    monkeypatch.setattr(app, "WORDLIST_MAX_FILE_BYTES", 2)
+    assert "size limit" in app.resolve_wordlist_profiles(["limited"])[1]
+
+
+def test_merged_wordlist_size_limit_is_enforced(monkeypatch, tmp_path):
+    one = b"aa\n"
+    two = b"bb\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [
+        _profile("one", "one.txt", one), _profile("two", "two.txt", two),
+    ])
+    (root / "one.txt").write_bytes(one)
+    (root / "two.txt").write_bytes(two)
+    output = tmp_path / "job"; output.mkdir()
+    monkeypatch.setattr(app, "WORDLIST_MAX_FILE_BYTES", 3)
+    assert "size limit" in app.merge_wordlist_profiles(["one", "two"], str(output))[1]
+
+
+def test_combined_wordlist_size_limit_is_checked_before_content_validation(monkeypatch, tmp_path):
+    one = b"one\n"
+    two = b"two\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [
+        _profile("one", "one.txt", one), _profile("two", "two.txt", two),
+    ])
+    (root / "one.txt").write_bytes(one)
+    (root / "two.txt").write_bytes(two)
+    monkeypatch.setattr(app, "WORDLIST_MAX_COMBINED_BYTES", len(one) + len(two) - 1)
+    with patch.object(app, "_validate_wordlist_content", side_effect=AssertionError("must not read content")):
+        assert "combined size" in app.resolve_wordlist_profiles(["one", "two"])[1]
+
+
+def test_merge_creation_is_exclusive_private_and_does_not_follow_symlinks(monkeypatch, tmp_path):
+    content = b"admin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("safe", "safe.txt", content)])
+    (root / "safe.txt").write_bytes(content)
+    output = tmp_path / "job"; output.mkdir()
+    merged, error = app.merge_wordlist_profiles(["safe"], str(output))
+    assert not error
+    assert (Path(merged["path"]).stat().st_mode & 0o777) == 0o600
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("unchanged", encoding="utf-8")
+    collision_output = tmp_path / "collision"; collision_output.mkdir()
+    (collision_output / "merged_wordlist.txt").symlink_to(outside)
+    _merged, error = app.merge_wordlist_profiles(["safe"], str(collision_output))
+    assert "unsafe" in error
+    assert outside.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_merge_does_not_overwrite_an_existing_merged_wordlist(monkeypatch, tmp_path):
+    content = b"admin\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("safe", "safe.txt", content)])
+    (root / "safe.txt").write_bytes(content)
+    output = tmp_path / "job"; output.mkdir()
+    existing = output / "merged_wordlist.txt"
+    existing.write_text("existing\n", encoding="utf-8")
+    _merged, error = app.merge_wordlist_profiles(["safe"], str(output))
+    assert "could not create" in error
+    assert existing.read_text(encoding="utf-8") == "existing\n"
+
+
+def test_wordlist_profiles_endpoint_is_authenticated_and_hides_paths(monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    with app.app.test_client() as client:
+        denied = client.get("/api/wordlists/profiles")
+        allowed = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer dir-test-token"})
+    assert denied.status_code == 401
+    assert allowed.status_code == 200
+    payload = allowed.get_json()
+    assert payload["profiles"][0]["id"] == "common"
+    assert "path" not in payload["profiles"][0]
+
+
+def test_common_directory_api_accepts_profile_ids_and_preserves_default(monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    with app.jobs_lock:
+        app.jobs.clear()
+    headers = {"Authorization": "Bearer dir-test-token"}
+    with patch.object(app.scan_executor, "submit") as submit, app.app.test_client() as client:
+        default_response = client.post("/api/scan/common-dirs", json={"url": "https://example.test"}, headers=headers)
+        selected_response = client.post("/api/scan/common-dirs", json={"url": "https://example.test", "wordlist_profiles": ["common"]}, headers=headers)
+        invalid_response = client.post("/api/scan/common-dirs", json={"url": "https://example.test", "wordlist_profiles": ["../../etc/passwd"]}, headers=headers)
+        raw_path_response = client.post("/api/scan/common-dirs", json={"url": "https://example.test", "wordlist_path": "/etc/passwd"}, headers=headers)
+    assert default_response.status_code == selected_response.status_code == 200
+    assert invalid_response.status_code == raw_path_response.status_code == 400
+    assert submit.call_count == 2
+    assert submit.call_args_list[0].args[-1] is None
+    assert submit.call_args_list[1].args[-1] == ["common"]
+
+
+def test_common_directory_api_rejects_non_object_json_bodies(monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    headers = {"Authorization": "Bearer dir-test-token"}
+    with app.app.test_client() as client:
+        array_response = client.post("/api/scan/common-dirs", json=["https://example.test"], headers=headers)
+        string_response = client.post(
+            "/api/scan/common-dirs", data=json.dumps("https://example.test"),
+            content_type="application/json", headers=headers,
+        )
+    assert array_response.status_code == string_response.status_code == 400
+    assert array_response.get_json() == string_response.get_json() == {"error": "request body must be a JSON object"}
+
+
+def test_common_directory_api_rejects_non_string_target_fields(monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    headers = {"Authorization": "Bearer dir-test-token"}
+    invalid_fields = {
+        "url": 123,
+        "domain": ["example.test"],
+        "alive_file": {"path": "results/alive.txt"},
+    }
+    with app.app.test_client() as client:
+        for field, value in invalid_fields.items():
+            response = client.post("/api/scan/common-dirs", json={field: value}, headers=headers)
+            assert response.status_code == 400
+            assert response.get_json() == {"error": f"{field} must be a string"}
+
+
+def test_seclists_profiles_are_registered_installed_and_resolvable():
+    expected = {
+        "raft-small-directories", "raft-small-files", "common-api-endpoints",
+        "raft-medium-directories", "raft-medium-files", "raft-large-directories",
+        "raft-large-files", "raft-small-directories-lowercase", "raft-small-files-lowercase",
+    }
+    profiles, error = app._load_wordlist_manifest()
+    assert not error
+    assert expected <= set(profiles)
+    for profile_id in expected:
+        profile = profiles[profile_id]
+        assert profile["storage"] == "optional"
+        assert profile["installation"] == "installed"
+        assert profile["entry_count"] > 0
+        assert profile["file_size"] > 0
+    resolved, error = app.resolve_wordlist_profiles(["raft-small-directories", "common-api-endpoints"])
+    assert not error
+    assert [item["profile"]["id"] for item in resolved] == ["raft-small-directories", "common-api-endpoints"]
+
+
+def test_unavailable_optional_profile_is_not_selectable_and_common_still_resolves(monkeypatch, tmp_path):
+    common = b"admin\n"
+    optional = b"api\n"
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [
+        _profile("common", "common.txt", common),
+        _profile("installed", "installed.txt", optional, storage="optional", installation="installed"),
+        _profile("unavailable", "unavailable.txt", optional, storage="optional", installation="unavailable"),
+    ])
+    optional_root = tmp_path / "optional"; optional_root.mkdir()
+    (root / "common.txt").write_bytes(common)
+    (optional_root / "installed.txt").write_bytes(optional)
+    monkeypatch.setattr(app, "OPTIONAL_WORDLIST_ROOT", str(optional_root))
+    assert not app.resolve_wordlist_profiles()[1]
+    assert not app.resolve_wordlist_profiles(["installed"])[1]
+    assert "unavailable" in app.resolve_wordlist_profiles(["unavailable"])[1]
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    with app.app.test_client() as client:
+        payload = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer dir-test-token"}).get_json()
+    unavailable = next(profile for profile in payload["profiles"] if profile["id"] == "unavailable")
+    assert unavailable["installed"] is False
+    assert "path" not in unavailable
+
+
+def _load_seclists_importer():
+    path = Path(__file__).with_name("scripts") / "import_seclists.py"
+    spec = importlib.util.spec_from_file_location("import_seclists_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_seclists_importer_dry_run_and_failure_preserve_existing_registry(tmp_path):
+    importer = _load_seclists_importer()
+    importer.PROFILES = (("sample", "sample.txt", "Sample", "test"),)
+    source = tmp_path / "source"; source.mkdir()
+    destination = tmp_path / "destination"
+    manifest = tmp_path / "profiles.json"
+    source_file = source / "sample.txt"; source_file.write_text("admin\napi\n", encoding="utf-8")
+    original_manifest = {"version": 1, "profiles": [{"id": "custom", "note": "preserve"}]}
+    manifest.write_text(json.dumps(original_manifest), encoding="utf-8")
+
+    assert importer.run(source, destination, manifest, dry_run=True) == 0
+    assert not destination.exists()
+    assert importer.run(source, destination, manifest) == 0
+    installed_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+    assert any(profile.get("id") == "custom" for profile in installed_manifest["profiles"])
+    assert (destination / "sample.txt").read_text(encoding="utf-8") == "admin\napi\n"
+
+    source_file.write_text("changed\n", encoding="utf-8")
+    before_failure = manifest.read_bytes()
+    assert importer.run(source, destination, manifest) == 1
+    assert manifest.read_bytes() == before_failure
+    assert (destination / "sample.txt").read_text(encoding="utf-8") == "admin\napi\n"
