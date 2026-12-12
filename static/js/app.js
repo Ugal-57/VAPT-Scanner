@@ -670,7 +670,7 @@ function refreshHistory() {
           ? `Alive: ${s.result_summary?.alive_count ?? '—'}`
           : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
         const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
-        const canLoad    = s.status === 'completed';
+        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status));
         const canJump    = s.status === 'running';
         const isClickable = canLoad || canJump;
 
@@ -964,6 +964,9 @@ function startCommonDirScan() {
   document.getElementById('common-terminal-card').style.display = 'block';
   document.getElementById('common-stats-row').style.display = 'grid';
   document.getElementById('common-results-card').style.display = 'none';
+  state.commonResults = { findings: [], _outputFile: null };
+  const commonStatus = document.getElementById('common-results-status');
+  if (commonStatus) commonStatus.textContent = '';
   document.getElementById('common-stat-scanned').textContent = '0';
   document.getElementById('common-stat-found').textContent = '0';
   document.getElementById('common-stat-elapsed').textContent = '0s';
@@ -975,7 +978,7 @@ function startCommonDirScan() {
 
   startElapsed('commonElapsedTimer', 'common-stat-elapsed');
   termAppend('common-terminal', `[*] Target: ${targetUrl || aliveFile}`);
-  termAppend('common-terminal', `[*] Wordlist profiles: ${wordlistProfiles.join(', ')} (${selectedEntries} source entries) — reporting 200 OK only`);
+  termAppend('common-terminal', `[*] Wordlist profiles: ${wordlistProfiles.join(', ')} (${selectedEntries} source entries) — reporting HTTP 200, 301, 302, and 403 responses`);
 
   fetch('/api/scan/common-dirs', {
     method: 'POST',
@@ -1032,12 +1035,11 @@ function streamCommonJob(jobId) {
       if (data.status === 'completed') {
         document.getElementById('dir-badge').textContent = 'DONE';
         document.getElementById('dir-badge').className = 'module-badge module-badge--done';
-        loadCommonDirResults(data.result);
       } else {
-        document.getElementById('dir-badge').textContent = data.status === 'stopped' ? 'STOPPED' : 'FAILED';
+        document.getElementById('dir-badge').textContent = commonScanStatusLabel(data.status);
         document.getElementById('dir-badge').className = 'module-badge module-badge--failed';
-        if (data.status !== 'stopped') toast('Scan failed. Check terminal output.', true);
       }
+      loadCommonDirResults(data.result || {}, data.status);
       document.getElementById('start-common-btn').disabled = false;
       document.getElementById('stop-common-btn').style.display = 'none';
       refreshHistory();
@@ -1052,17 +1054,33 @@ function streamCommonJob(jobId) {
 }
 
 // ─── Load Common Dir Results ──────────────────────────────
-function loadCommonDirResults(result) {
-  if (!result) return;
-  const findings = result.findings || [];
-  state.commonResults = { findings, _outputFile: result.output_file };
+function commonScanStatusLabel(status) {
+  if (status === 'TIMED_OUT') return 'TIMED OUT';
+  if (status === 'partial') return 'PARTIAL';
+  return String(status || 'UNKNOWN').toUpperCase();
+}
+
+function commonScanStatusMessage(status, findingsCount) {
+  if (status === 'completed') return `Completed — ${findingsCount} matching path${findingsCount === 1 ? '' : 's'} reported.`;
+  const label = commonScanStatusLabel(status);
+  if (findingsCount) return `${label} — ${findingsCount} previously collected matching path${findingsCount === 1 ? '' : 's'} remain available below.`;
+  return `${label} — scan did not complete and no matching paths were collected.`;
+}
+
+function loadCommonDirResults(result, status = 'completed') {
+  const safeResult = result && typeof result === 'object' ? result : {};
+  const findings = Array.isArray(safeResult.findings) ? safeResult.findings : [];
+  state.commonResults = { findings, _outputFile: safeResult.output_file || null };
 
   document.getElementById('common-stat-found').textContent = findings.length;
+  const statusEl = document.getElementById('common-results-status');
+  if (statusEl) statusEl.textContent = commonScanStatusMessage(status, findings.length);
   document.getElementById('common-results-card').style.display = 'block';
   renderCommonFindingsTable(findings);
 
-  if (findings.length > 0) toast(`📂 ${findings.length} common directories found!`);
-  else toast('✓ No common directories found.');
+  if (findings.length > 0) toast(`📂 ${findings.length} common directories available (${commonScanStatusLabel(status)}).`);
+  else if (status === 'completed') toast('✓ No common directories found.');
+  else toast(`${commonScanStatusLabel(status)} — no matching paths were collected.`, true);
 }
 
 function renderCommonFindingsTable(findings) {
@@ -1071,6 +1089,11 @@ function renderCommonFindingsTable(findings) {
   tbody.innerHTML = '';
 
   if (!findings || findings.length === 0) {
+    const message = noMsg.querySelector('span:last-child');
+    if (message) {
+      const status = document.getElementById('common-results-status')?.textContent || '';
+      message.textContent = status.includes('Completed') ? 'No common directories found.' : 'No matching paths were collected before the scan ended.';
+    }
     noMsg.style.display = 'flex';
     return;
   }
@@ -1415,13 +1438,10 @@ window.loadHistoryItem = function(jobId, type) {
       document.getElementById('common-stat-found').textContent = findings.length;
       document.getElementById('common-stat-scanned').textContent = '—';
       document.getElementById('common-stat-elapsed').textContent = '—';
-      document.getElementById('dir-badge').textContent = 'DONE';
-      document.getElementById('dir-badge').className = 'module-badge module-badge--done';
-      document.getElementById('common-results-card').style.display = 'block';
+      document.getElementById('dir-badge').textContent = job.status === 'completed' ? 'DONE' : commonScanStatusLabel(job.status);
+      document.getElementById('dir-badge').className = job.status === 'completed' ? 'module-badge module-badge--done' : 'module-badge module-badge--failed';
       document.getElementById('common-terminal-card').style.display = 'none';
-      renderCommonFindingsTable(findings);
-
-      toast(findings.length > 0 ? `📂 Loaded: ${findings.length} paths` : '✓ No paths found');
+      loadCommonDirResults(result, job.status);
       document.getElementById('history-panel').classList.remove('open');
     })
     .catch(e => toast('Failed: ' + e.message, true));
@@ -2178,7 +2198,7 @@ window.refreshHistory = function() {
           ? `Dump: ${s.status === 'completed' ? 'done' : s.status}`
           : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
         const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
-        const canLoad    = s.status === 'completed';
+        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status));
         const canJump    = s.status === 'running';
         const isClickable = canLoad || canJump;
 
@@ -2701,6 +2721,9 @@ function _startHostscanJob(ip, hostname, protocol, port, acceptUnverified, candM
   document.getElementById('common-terminal-card').style.display = 'block';
   document.getElementById('common-stats-row').style.display = 'grid';
   document.getElementById('common-results-card').style.display = 'none';
+  state.commonResults = { findings: [], _outputFile: null };
+  const hostscanStatus = document.getElementById('common-results-status');
+  if (hostscanStatus) hostscanStatus.textContent = '';
   document.getElementById('common-stat-scanned').textContent = '0';
   document.getElementById('common-stat-found').textContent = '0';
   document.getElementById('common-stat-elapsed').textContent = '0s';
@@ -2790,7 +2813,7 @@ window.refreshHistory = function() {
           ? `Paths: ${s.result_summary?.total_findings ?? '—'}`
           : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
         const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
-        const canLoad    = s.status === 'completed';
+        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status));
         const canJump    = s.status === 'running';
         const isClickable = canLoad || canJump;
 
@@ -2851,15 +2874,10 @@ window.loadHistoryItem = function(jobId, type) {
       document.getElementById('common-stat-elapsed').textContent = '—';
       document.getElementById('common-terminal-title').textContent =
         `ffuf — hostscan ${result.protocol}://${result.hostname} (pinned to ${result.ip}:${result.port})`;
-      document.getElementById('dir-badge').textContent = 'DONE';
-      document.getElementById('dir-badge').className = 'module-badge module-badge--done';
-      document.getElementById('common-results-card').style.display = 'block';
+      document.getElementById('dir-badge').textContent = job.status === 'completed' ? 'DONE' : commonScanStatusLabel(job.status);
+      document.getElementById('dir-badge').className = job.status === 'completed' ? 'module-badge module-badge--done' : 'module-badge module-badge--failed';
       document.getElementById('common-terminal-card').style.display = 'none';
-      renderCommonFindingsTable(findings);
-
-      toast(findings.length > 0
-        ? `📂 Loaded: ${findings.length} paths`
-        : '✓ No paths found');
+      loadCommonDirResults(result, job.status);
       document.getElementById('history-panel').classList.remove('open');
     })
     .catch(e => toast('Failed: ' + e.message, true));

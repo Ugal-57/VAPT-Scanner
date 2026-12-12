@@ -1089,15 +1089,110 @@ def run_gitdump_job(job_id, base_url, label):
         set_job_status(job_id, "failed")
 
 
+def _recover_top_level_ffuf_results(raw_payload):
+    """Return complete objects from a truncated top-level FFUF results array.
+
+    This deliberately walks the top-level object with JSONDecoder instead of
+    searching text. Nested ``results`` keys and the word inside a JSON string
+    are consumed as values and can never be selected as the FFUF result array.
+    ``None`` means the top-level results array was not safely identified.
+    """
+    decoder = json.JSONDecoder()
+    position = 0
+    length = len(raw_payload)
+
+    def skip_whitespace(index):
+        while index < length and raw_payload[index] in " \t\r\n":
+            index += 1
+        return index
+
+    position = skip_whitespace(position)
+    if position >= length or raw_payload[position] != "{":
+        return None
+    position += 1
+
+    while True:
+        position = skip_whitespace(position)
+        if position >= length:
+            return None
+        if raw_payload[position] == "}":
+            return None
+        try:
+            key, position = decoder.raw_decode(raw_payload, position)
+        except ValueError:
+            return None
+        if not isinstance(key, str):
+            return None
+        position = skip_whitespace(position)
+        if position >= length or raw_payload[position] != ":":
+            return None
+        position = skip_whitespace(position + 1)
+
+        if key == "results":
+            if position >= length or raw_payload[position] != "[":
+                return None
+            position += 1
+            rows = []
+            while True:
+                position = skip_whitespace(position)
+                if position >= length:
+                    return rows
+                if raw_payload[position] == "]":
+                    return rows
+                try:
+                    row, position = decoder.raw_decode(raw_payload, position)
+                except ValueError:
+                    return rows
+                if not isinstance(row, dict):
+                    return None
+                rows.append(row)
+                position = skip_whitespace(position)
+                if position >= length:
+                    return rows
+                if raw_payload[position] == "]":
+                    return rows
+                if raw_payload[position] != ",":
+                    return rows
+                position += 1
+
+        # A malformed value before the top-level results member means its
+        # position cannot be established safely, so do not recover anything.
+        try:
+            _value, position = decoder.raw_decode(raw_payload, position)
+        except ValueError:
+            return None
+        position = skip_whitespace(position)
+        if position >= length:
+            return None
+        if raw_payload[position] == "}":
+            return None
+        if raw_payload[position] != ",":
+            return None
+        position += 1
+
+
 def _parse_ffuf_json_file(path):
-    """Parse only FFUF's structured output file, never terminal output."""
+    """Parse FFUF JSON, retaining only complete top-level result objects."""
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         return [], "missing or empty FFUF JSON output"
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            payload = json.load(fh)
-    except (OSError, ValueError) as exc:
+            raw_payload = fh.read()
+    except OSError as exc:
         return [], f"invalid FFUF JSON output: {type(exc).__name__}"
+    try:
+        payload = json.loads(raw_payload)
+    except ValueError as exc:
+        # FFUF writes one JSON document. If it is terminated while writing,
+        # retain only complete result objects already present in its top-level
+        # results array; never attempt to repair or infer a truncated record.
+        rows = _recover_top_level_ffuf_results(raw_payload)
+        if rows is None:
+            return [], f"invalid FFUF JSON output: {type(exc).__name__}"
+        payload = {"results": rows}
+        parse_error = f"partial FFUF JSON output: {type(exc).__name__}"
+    else:
+        parse_error = ""
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
         return [], "FFUF JSON output has no results array"
     findings = []
@@ -1110,7 +1205,7 @@ def _parse_ffuf_json_file(path):
             "lines": row.get("lines", 0), "content_type": row.get("content-type", ""),
             "redirect": row.get("redirectlocation", ""), "host": row.get("host", ""),
         })
-    return findings, ""
+    return findings, parse_error
 
 
 def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordlist_profiles=None):
@@ -1199,6 +1294,9 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordl
         elif timeout_triggered[0]:
             append_line(job_id, f"[!] Scan timed out ({len(findings)} partial paths recovered).")
             set_job_status(job_id, "TIMED_OUT", result)
+        elif parse_error:
+            append_line(job_id, f"[!] FFUF JSON was incomplete or malformed ({parse_error}); preserving {len(findings)} recovered paths. Scan failed.")
+            set_job_status(job_id, "failed", result)
         elif process.returncode != 0 and findings:
             append_line(job_id, f"[!] FFUF exited with code {process.returncode}; preserving {len(findings)} partial paths.")
             set_job_status(job_id, "partial", result)
@@ -4255,7 +4353,10 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
         elif timeout_triggered[0]:
             append_line(job_id, "[!] Hostname-aware scan timed out.")
             set_job_status(job_id, "TIMED_OUT", result)
-        elif process.returncode == 0 and not parse_error:
+        elif parse_error:
+            append_line(job_id, f"[!] FFUF JSON was incomplete or malformed ({parse_error}); preserving {len(findings)} recovered paths. Scan failed.")
+            set_job_status(job_id, "failed", result)
+        elif process.returncode == 0:
             append_line(job_id, f"[✓] Hostname-aware scan complete. {len(findings)} path(s) found.")
             set_job_status(job_id, "completed", result)
         elif findings:

@@ -187,6 +187,61 @@ def test_ffuf_json_parser_reads_only_structured_results(tmp_path):
     assert findings == [{"code": "200", "url": "https://example.test/admin", "length": 12, "words": 0, "lines": 0, "content_type": "", "redirect": "", "host": ""}]
 
 
+def test_ffuf_json_parser_accepts_empty_valid_results_array(tmp_path):
+    output = tmp_path / "ffuf_results.json"
+    output.write_text(json.dumps({"results": []}), encoding="utf-8")
+    findings, error = app._parse_ffuf_json_file(str(output))
+    assert findings == []
+    assert not error
+
+
+def test_ffuf_json_parser_recovers_only_top_level_results_after_nested_results_key(tmp_path):
+    output = tmp_path / "ffuf_results.json"
+    output.write_text(
+        '{"metadata":{"results":[{"status":500,"url":"https://nested.test/nope"}]},'
+        '"results":[{"status":200,"url":"https://example.test/admin"},{"status":403',
+        encoding="utf-8",
+    )
+    findings, error = app._parse_ffuf_json_file(str(output))
+    assert [item["url"] for item in findings] == ["https://example.test/admin"]
+    assert error.startswith("partial FFUF JSON output:")
+
+
+def test_ffuf_json_parser_ignores_results_text_inside_json_string(tmp_path):
+    output = tmp_path / "ffuf_results.json"
+    output.write_text(
+        '{"note":"the text \\"results\\": [ is not a member",'
+        '"results":[{"status":200,"url":"https://example.test/admin"},{"status":403',
+        encoding="utf-8",
+    )
+    findings, error = app._parse_ffuf_json_file(str(output))
+    assert [item["url"] for item in findings] == ["https://example.test/admin"]
+    assert error.startswith("partial FFUF JSON output:")
+
+
+def test_ffuf_json_parser_rejects_malformed_content_before_top_level_results(tmp_path):
+    output = tmp_path / "ffuf_results.json"
+    output.write_text(
+        '{"metadata":{"broken":},"results":[{"status":200,"url":"https://example.test/admin"}',
+        encoding="utf-8",
+    )
+    findings, error = app._parse_ffuf_json_file(str(output))
+    assert findings == []
+    assert error.startswith("invalid FFUF JSON output:")
+
+
+def test_ffuf_json_parser_recovers_multiple_complete_records_before_trailing_object(tmp_path):
+    output = tmp_path / "ffuf_results.json"
+    output.write_text(
+        '{"results":[{"status":200,"url":"https://example.test/admin"},'
+        '{"status":403,"url":"https://example.test/private"},{"status":302',
+        encoding="utf-8",
+    )
+    findings, error = app._parse_ffuf_json_file(str(output))
+    assert [item["url"] for item in findings] == ["https://example.test/admin", "https://example.test/private"]
+    assert error.startswith("partial FFUF JSON output:")
+
+
 def test_common_scan_nonzero_without_json_is_failed_not_zero_success(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "RESULTS_DIR", str(tmp_path))
     script = tmp_path / "common_dir_scan.sh"; script.write_text("#!/bin/sh\n")
@@ -235,6 +290,195 @@ def test_common_scan_nonzero_with_valid_json_preserves_partial_findings(tmp_path
         app.run_common_dirscan_script(job_id, "https://example.test", "example.test")
     assert app.jobs[job_id]["status"] == "partial"
     assert app.jobs[job_id]["result"]["total_findings"] == 1
+
+
+def _run_common_lifecycle(tmp_path, monkeypatch, *, returncode, output, terminal_status=None, trigger_timeout=False):
+    monkeypatch.setattr(app, "RESULTS_DIR", str(tmp_path))
+    (tmp_path / "common_dir_scan.sh").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(app, "SCRIPTS_DIR", str(tmp_path))
+
+    class Process:
+        pid = 991
+        def __init__(self):
+            self.returncode = returncode
+
+    def fake_popen(command, **kwargs):
+        Path(command[-1]).write_text(output, encoding="utf-8")
+        return Process()
+
+    def fake_stream(job_id, process, timeout_callback=None, **_kwargs):
+        if trigger_timeout:
+            timeout_callback(process)
+        if terminal_status:
+            app.set_job_status(job_id, terminal_status)
+
+    with patch.object(app.subprocess, "Popen", side_effect=fake_popen), patch.object(app, "stream_process_output", side_effect=fake_stream):
+        job_id = _job()
+        app.run_common_dirscan_script(job_id, "https://example.test", "example.test")
+    return app.jobs[job_id]
+
+
+def test_common_scan_completed_retains_structured_findings(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=0,
+        output=json.dumps({"results": [{"status": 200, "url": "https://example.test/admin"}]}),
+    )
+    assert job["status"] == "completed"
+    assert job["result"]["findings"][0]["url"].endswith("/admin")
+
+
+def test_common_scan_stopped_retains_partial_findings(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=143, terminal_status="stopped",
+        output=json.dumps({"results": [{"status": 403, "url": "https://example.test/private"}]}),
+    )
+    assert job["status"] == "stopped"
+    assert job["result"]["total_findings"] == 1
+
+
+def test_common_scan_timed_out_retains_partial_findings(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=143, trigger_timeout=True,
+        output=json.dumps({"results": [{"status": 301, "url": "https://example.test/login"}]}),
+    )
+    assert job["status"] == "TIMED_OUT"
+    assert job["result"]["total_findings"] == 1
+
+
+def test_common_scan_failed_process_with_findings_is_partial_and_retained(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=2,
+        output=json.dumps({"results": [{"status": 302, "url": "https://example.test/redirect"}]}),
+    )
+    assert job["status"] == "partial"
+    assert job["result"]["total_findings"] == 1
+
+
+def test_common_scan_nonzero_with_valid_empty_json_is_failed(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=2,
+        output=json.dumps({"results": []}),
+    )
+    assert job["status"] == "failed"
+    assert job["result"]["findings"] == []
+
+
+def test_common_scan_stopped_without_findings_keeps_empty_result(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=143, terminal_status="stopped",
+        output=json.dumps({"results": []}),
+    )
+    assert job["status"] == "stopped"
+    assert job["result"]["findings"] == []
+
+
+def test_common_scan_timed_out_without_findings_keeps_empty_result(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=143, trigger_timeout=True,
+        output=json.dumps({"results": []}),
+    )
+    assert job["status"] == "TIMED_OUT"
+    assert job["result"]["findings"] == []
+
+
+def test_common_scan_stop_and_timeout_take_precedence_over_malformed_recovery(tmp_path, monkeypatch):
+    truncated = '{"results":[{"status":200,"url":"https://example.test/admin"},{"status":403'
+    stopped = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=143, terminal_status="stopped", output=truncated,
+    )
+    timed_out = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=143, trigger_timeout=True, output=truncated,
+    )
+    assert stopped["status"] == "stopped"
+    assert timed_out["status"] == "TIMED_OUT"
+    assert stopped["result"]["total_findings"] == timed_out["result"]["total_findings"] == 1
+
+
+def test_ffuf_parser_recovers_complete_records_before_malformed_trailing_json(tmp_path):
+    output = tmp_path / "ffuf_results.json"
+    output.write_text('{"results":[{"status":200,"url":"https://example.test/admin"},{"status":403', encoding="utf-8")
+    findings, error = app._parse_ffuf_json_file(str(output))
+    assert [item["url"] for item in findings] == ["https://example.test/admin"]
+    assert error.startswith("partial FFUF JSON output:")
+
+
+def test_common_scan_incomplete_json_is_failed_but_retains_complete_records(tmp_path, monkeypatch):
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=0,
+        output='{"results":[{"status":200,"url":"https://example.test/admin"},{"status":403',
+    )
+    assert job["status"] == "failed"
+    assert [item["url"] for item in job["result"]["findings"]] == ["https://example.test/admin"]
+
+
+def test_partial_common_report_is_downloadable(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    job = _run_common_lifecycle(
+        tmp_path, monkeypatch, returncode=2,
+        output=json.dumps({"results": [{"status": 403, "url": "https://example.test/private"}]}),
+    )
+    assert job["status"] == "partial"
+    with app.app.test_client() as client:
+        response = client.get(
+            "/api/download",
+            query_string={"path": job["result"]["output_file"]},
+            headers={"Authorization": "Bearer dir-test-token"},
+        )
+    assert response.status_code == 200
+    assert b"403 https://example.test/private" in response.data
+
+
+def test_common_history_api_returns_terminal_statuses_and_results(monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    with app.jobs_lock:
+        app.jobs.clear()
+    expected = {}
+    for job_type, status in (("commondir", "completed"), ("commondir", "partial"), ("commondir", "stopped"), ("commondir", "TIMED_OUT"), ("hostscan", "failed")):
+        job_id = app.new_job(job_type, f"{status}.example.test")
+        result = {"findings": [{"url": f"https://{status}.example.test/admin"}], "total_findings": 1}
+        app.set_job_status(job_id, status, result)
+        expected[job_id] = (status, result)
+
+    with app.app.test_client() as client:
+        for job_id, (status, result) in expected.items():
+            response = client.get(f"/api/jobs/{job_id}/status", headers={"Authorization": "Bearer dir-test-token"})
+            assert response.status_code == 200
+            payload = response.get_json()
+            assert payload["status"] == status
+            assert payload["result"] == result
+        denied = client.get(f"/api/jobs/{next(iter(expected))}/status")
+    assert denied.status_code == 401
+
+
+def test_download_remains_authenticated_and_rejects_path_traversal(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
+    monkeypatch.setattr(app, "RESULTS_DIR", str(tmp_path))
+    safe_file = tmp_path / "partial.txt"
+    safe_file.write_text("partial finding\n", encoding="utf-8")
+    with app.app.test_client() as client:
+        denied = client.get("/api/download", query_string={"path": str(safe_file)})
+        traversal = client.get("/api/download", query_string={"path": "/etc/passwd"}, headers={"Authorization": "Bearer dir-test-token"})
+    assert denied.status_code == 401
+    assert traversal.status_code == 403
+
+
+# Browser-level JavaScript tests are not available in this repository. These
+# assertions intentionally verify that the frontend source retains the terminal
+# result, stale-state, history, and wording guards wired above.
+def test_frontend_source_handles_terminal_results_without_stale_rows():
+    js = Path(__file__).with_name("static").joinpath("js/app.js").read_text(encoding="utf-8")
+    assert "tbody.innerHTML = '';" in js
+    assert "loadCommonDirResults(data.result || {}, data.status);" in js
+    assert "['partial', 'stopped', 'TIMED_OUT', 'failed']" in js
+    assert "state.commonResults = { findings: [], _outputFile: null };" in js
+    assert "commonScanStatusMessage(status, findings.length)" in js
+    assert js.count("['partial', 'stopped', 'TIMED_OUT', 'failed']") == 3
+
+
+def test_frontend_source_describes_actual_ffuf_status_matches():
+    js = Path(__file__).with_name("static").joinpath("js/app.js").read_text(encoding="utf-8")
+    assert "reporting HTTP 200, 301, 302, and 403 responses" in js
+    assert "reporting 200 OK only" not in js
 
 
 def test_ffuf_threads_use_effective_quota_and_configured_bound(monkeypatch):
