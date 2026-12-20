@@ -2524,7 +2524,9 @@ def _nuclei_cve_applicability(item, evidence):
 
 def select_nuclei_templates(categories, technologies=None, web_budget=None):
     evidence = _nuclei_technology_evidence(technologies or [])
-    inventory = nuclei_template_inventory()
+    # Other processes can revoke approval or replace a file without invalidating
+    # this process's cache. Recheck custom hashes and policy on every selection.
+    inventory = nuclei_template_inventory(refresh_custom="custom" in categories)
     selected, skipped, seen = [], [], set()
     for category in categories:
         for item in inventory:

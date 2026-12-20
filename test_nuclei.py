@@ -911,3 +911,93 @@ def test_approval_unreadable_then_restored(approval_catalog):
         assert "secret" not in response.text
         assert client.post("/api/nuclei/templates/approve", json={"id": "sample"}).status_code == 400
     assert client.get("/api/nuclei/templates").json["templates"][0]["approval_status"] == "approved"
+
+
+def _preview_custom_ids(client):
+    response = client.post("/api/nuclei/templates/preview", json={"profile": "custom"})
+    assert response.status_code == 200
+    return [row["id"] for row in response.json["selected"]]
+
+
+@pytest.mark.parametrize("change", [
+    "revoke", "disable", "remove", "malformed", "wrong_id", "wrong_type",
+    "duplicate_field", "changed_content", "unreadable",
+])
+def test_approval_freshness_without_dashboard(approval_catalog, change):
+    client, path, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    assert _preview_custom_ids(client) == ["sample"]
+
+    if change == "remove":
+        record.unlink()
+    elif change == "changed_content":
+        path.write_text(path.read_text().replace("Sample", "Edited"))
+    elif change == "malformed":
+        record.write_text('{"approved":')
+    elif change == "duplicate_field":
+        record.write_text('{"approved":false,' + json.dumps(decision)[1:])
+    elif change == "unreadable":
+        original_open = open
+
+        def restricted(filename, *args, **kwargs):
+            if Path(filename) == record:
+                raise PermissionError("temporary fixture failure")
+            return original_open(filename, *args, **kwargs)
+
+        with patch.object(app, "open", restricted, create=True):
+            assert _preview_custom_ids(client) == []
+        assert _preview_custom_ids(client) == ["sample"]
+        return
+    else:
+        update = {"revoke": {"approved": False}, "disable": {"enabled": False},
+                  "wrong_id": {"id": "other"}, "wrong_type": {"approved": "false"}}[change]
+        record.write_text(json.dumps({**decision, **update}))
+
+    assert _preview_custom_ids(client) == []
+    record.write_text(json.dumps(dict(decision, sha256=app._nuclei_hash(path))))
+    assert _preview_custom_ids(client) == ["sample"]
+
+
+def _reject_fixture_in_process(root):
+    """Use a separate Flask application and inventory cache over shared fixture files."""
+    os.environ["SCANNER_API_TOKEN"] = "fixture-token"
+    app.NUCLEI_OFFICIAL_TEMPLATES_DIR = str(root / "OFFICIAL_TEMPLATES")
+    app.NUCLEI_CUSTOM_TEMPLATES_DIR = str(root / "CUSTOM_TEMPLATES")
+    app.NUCLEI_METADATA_DIR = str(root / "METADATA")
+    with app.app.test_client() as client:
+        response = client.post("/api/nuclei/templates/reject", json={"id": "sample"},
+                               headers={"Authorization": "Bearer fixture-token"})
+        assert response.status_code == 200 and response.json["ok"] is True
+
+
+def test_approval_freshness_across_processes(approval_catalog, tmp_path):
+    import multiprocessing
+
+    client, _, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    assert _preview_custom_ids(client) == ["sample"]
+    writer = multiprocessing.get_context("spawn").Process(target=_reject_fixture_in_process, args=(tmp_path,))
+    writer.start()
+    writer.join(timeout=20)
+    if writer.is_alive():
+        writer.terminate()
+        writer.join()
+        pytest.fail("Fixture administrative action timed out")
+    assert writer.exitcode == 0
+    assert json.loads(record.read_text())["approved"] is False
+    assert _preview_custom_ids(client) == []
+
+
+def test_approval_freshness_reuses_official_inventory(approval_catalog):
+    client, _, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    write_template(Path(app.NUCLEI_OFFICIAL_TEMPLATES_DIR), "official.yaml",
+                   "id: official\ninfo: {name: Official}\nhttp: []\n")
+    with patch.object(app, "_nuclei_item_from_yaml", wraps=app._nuclei_item_from_yaml) as read:
+        assert _preview_custom_ids(client) == ["sample"]
+        read.reset_mock()
+        app.select_nuclei_templates(["basic"])
+        read.assert_not_called()
+        record.write_text(json.dumps(dict(decision, enabled=False)))
+        assert not app.select_nuclei_templates(["basic", "custom"])["selected"]
+        assert [call.args[1] for call in read.call_args_list] == ["custom"]
