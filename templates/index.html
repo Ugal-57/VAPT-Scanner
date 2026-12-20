@@ -624,7 +624,7 @@
                 <input type="checkbox" value="common" disabled> Checking configuration…
               </label>
             </div>
-            <div class="target-chips-label" id="common-wordlist-summary">Loading installed profiles…</div>
+            <div class="target-chips-label" id="common-wordlist-summary" data-errors='{{ configuration_errors | default({}) | tojson }}'>Loading wordlist profiles…</div>
           </div>
           <div class="target-chips-label">BUILT-IN PROFILE EXAMPLES</div>
           <div class="tool-chips">

@@ -818,6 +818,7 @@ def test_dashboard_retries_transient_read_failure(tmp_path, monkeypatch, dashboa
         with patch.object(app, "open", fail_resource, create=True):
             row = listing()
             assert row["availability"] == "unavailable" and row["installed"] is False
+            assert row["issue"] == "temporary"
             assert dashboard_cache.cache_info().currsize == 0
         assert listing()["availability"] == "available"
         assert listing()["installed"] is True
@@ -881,7 +882,7 @@ def test_dashboard_renderer_with_local_dom_stub():
         import pytest
         pytest.skip("Node required for renderer test")
     js = (Path(__file__).parent / "static/js/app.js").read_text(encoding="utf-8")
-    renderer = js[js.index("let commonWordlistProfiles"):js.index("function loadCommonWordlistProfiles")]
+    renderer = js[js.index("let commonWordlistProfiles"):js.index("async function loadCommonWordlistProfiles")]
     subprocess.run(["node", "-e", renderer + """
         const assert = require('node:assert/strict');
         const rows = [], summary = {};
@@ -1111,3 +1112,133 @@ def test_seclists_importer_dry_run_and_failure_preserve_existing_registry(tmp_pa
     assert importer.run(source, destination, manifest) == 1
     assert manifest.read_bytes() == before_failure
     assert (destination / "sample.txt").read_text(encoding="utf-8") == "admin\napi\n"
+
+
+@pytest.mark.parametrize("failure,code", [
+    ("missing", "registry_missing"), ("syntax", "registry_invalid"),
+    ("metadata", "registry_invalid"), ("permission", "temporary"),
+    ("unexpected", "registry_failure"),
+])
+def test_dashboard_registry_errors_and_recovery(tmp_path, monkeypatch, failure, code):
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("common", "common.txt", b"x\n")])
+    (root / "common.txt").write_bytes(b"x\n")
+    manifest = Path(app.WORDLIST_MANIFEST)
+    original = manifest.read_bytes()
+    secret = "/private/SCANNER_API_TOKEN=fixture-secret <script>"
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-secret")
+    headers = {"Authorization": "Bearer fixture-secret"}
+    with app.app.test_client() as client:
+        with monkeypatch.context() as context:
+            if failure == "missing":
+                manifest.unlink()
+            elif failure == "syntax":
+                manifest.write_text(secret)
+            elif failure == "metadata":
+                data = json.loads(original)
+                data["profiles"][0]["enabled"] = secret
+                manifest.write_text(json.dumps(data))
+            elif failure == "permission":
+                def denied(*args, **kwargs):
+                    raise PermissionError(secret)
+                context.setattr(app, "open", denied, raising=False)
+            else:
+                def unexpected():
+                    raise RuntimeError(secret)
+                context.setattr(app, "_load_wordlist_manifest", unexpected)
+            for response, status in [
+                (client.get("/api/wordlists/profiles", headers=headers), 500),
+                (client.post("/api/scan/common-dirs", json={}, headers=headers),
+                 500 if failure == "unexpected" else 400),
+            ]:
+                assert response.status_code == status
+                assert response.headers["X-Configuration-Error"] == code
+                assert response.get_json() == {"error": app._CONFIG_ERRORS[code]}
+                for private in ("fixture-secret", "/private", str(root), "SCANNER_API_TOKEN",
+                                "RuntimeError", "PermissionError", "Traceback", "<script>"):
+                    assert private not in response.text
+        manifest.write_bytes(original)
+        restored = client.get("/api/wordlists/profiles", headers=headers)
+        assert restored.get_json()["profiles"][0]["availability"] == "available"
+
+
+@pytest.mark.parametrize("profile_id,code", [
+    ("/private/fixture-secret", "missing"), ("off", "disabled"),
+    ("gone", "unavailable"), ("bad", "invalid"),
+])
+def test_dashboard_selection_errors(tmp_path, monkeypatch, profile_id, code):
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [
+        _profile("off", "off.txt", b"x\n", enabled=False),
+        _profile("gone", "gone.txt", b"x\n"),
+        _profile("bad", "bad.txt", b"x\n"),
+    ])
+    (root / "bad.txt").write_bytes(b"private resource contents")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    with app.app.test_client() as client, patch.object(app.scan_executor, "submit") as submit:
+        response = client.post("/api/scan/common-dirs", json={"wordlist_profiles": [profile_id]},
+                               headers={"Authorization": "Bearer fixture-token"})
+        assert response.status_code == 400
+        assert response.headers["X-Configuration-Error"] == code
+        assert response.get_json() == {"error": app._CONFIG_ERRORS[code]}
+        assert "private" not in response.text
+        submit.assert_not_called()
+
+
+def test_dashboard_error_rendering_and_refresh():
+    import shutil
+    if not shutil.which("node"):
+        pytest.skip("Node required for renderer test")
+    js = (Path(__file__).parent / "static/js/app.js").read_text(encoding="utf-8")
+    start = js.index("let commonWordlistProfiles")
+    renderer = js[start:js.index("document.addEventListener", start)]
+    subprocess.run(["node", "-e", renderer + """
+        const assert = require('node:assert/strict');
+        const rows = [], summary = {dataset:{errors:process.argv[1]},
+          set innerHTML(value){throw Error('unsafe rendering')}};
+        const container = {replaceChildren(){rows.length=0}, append(row){rows.push(row)}};
+        const document = {
+          getElementById: id => id.endsWith('summary') ? summary : container,
+          createElement: () => ({style:{}, append(box,text){this.text=text}}),
+          createTextNode: text => text
+        };
+        const unsafe = '<img src=x onerror=alert(1)> /secret';
+        const valid = {id:'common',enabled:true,installed:true,installation:'built-in',availability:'available'};
+        const reply = (body, ok=true, code=null) => ({ok, headers:{get:()=>code}, json:async()=>body});
+        let next;
+        const fetch = () => next;
+        (async () => {
+          next = reply({profiles:[valid]});
+          await loadCommonWordlistProfiles();
+          assert.equal(rows.length,1);
+          let finish;
+          next = new Promise(resolve=>finish=resolve);
+          const slow = loadCommonWordlistProfiles();
+          assert.equal(rows.length,0);
+          for (next of [reply({error:unsafe},false),reply({error:unsafe,profiles:[valid]}),
+                        reply({error:unsafe},false,unsafe),reply({profiles:{}})]) {
+            await loadCommonWordlistProfiles();
+            assert.equal(rows.length,0);
+            assert.equal(commonWordlistProfiles.length,0);
+            assert.match(summary.textContent,/Check your sign-in/);
+            assert.doesNotMatch(summary.textContent,/secret|img/);
+          }
+          next = reply({},false,'temporary');
+          await loadCommonWordlistProfiles();
+          finish(reply({profiles:[valid]}));
+          await slow;
+          assert.equal(summary.textContent,JSON.parse(process.argv[1]).temporary);
+          assert.equal(rows.length,0);
+          next = reply({profiles:[valid]});
+          await loadCommonWordlistProfiles();
+          await loadCommonWordlistProfiles();
+          assert.equal(rows.length,1);
+          assert.match(summary.textContent,/1 ready/);
+        })().catch(error=>{console.error(error);process.exitCode=1});
+    """, json.dumps(app._CONFIG_ERRORS)], check=True)
+
+
+def test_dashboard_error_catalog_in_template():
+    from html import unescape
+    with app.app.test_request_context("/"):
+        page = app.index()
+    catalog = page.split("data-errors='", 1)[1].split("'", 1)[0]
+    assert json.loads(unescape(catalog)) == app._CONFIG_ERRORS

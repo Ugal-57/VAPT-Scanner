@@ -126,13 +126,56 @@ def _wordlist_error(message):
     return None, message
 
 
+_CONFIG_ERRORS = {
+    "registry_missing": "Cannot load wordlist profiles. Ask an administrator to check the registry.",
+    "registry_invalid": "Invalid wordlist configuration. Ask an administrator to check the registry format and metadata.",
+    "registry_failure": "Cannot verify wordlists. Reload and contact an administrator if this continues.",
+    "temporary": "Cannot read the wordlist configuration. Retry or ask an administrator to check access.",
+    "missing": "Wordlist profile not found. Reload and select a listed profile.",
+    "disabled": "Wordlist profile disabled. Select an enabled profile.",
+    "unavailable": "Wordlist unavailable. Select another profile or ask an administrator to check installation.",
+    "invalid": "Wordlist validation failed. Ask an administrator to verify the file and registry entry.",
+    "selection": "Invalid wordlist selection. Select fewer profiles using registered IDs.",
+    "preparation": "Cannot prepare wordlists. Retry or ask an administrator to check storage and access.",
+}
+
+
+def _configuration_error(code, status=400):
+    # Keep the historical single-field JSON body for existing clients.
+    return jsonify(error=_CONFIG_ERRORS[code]), status, {"X-Configuration-Error": code}
+
+
+def _profile_error_code(error):
+    if error in _CONFIG_ERRORS:
+        return error
+    if error.startswith("wordlist registry"):
+        return "registry_invalid"
+    if error.startswith("unknown wordlist profile:"):
+        return "missing"
+    if error.startswith("wordlist profile is disabled:"):
+        return "disabled"
+    if error.startswith("wordlist profile is unavailable:") or error == "wordlist file is missing":
+        return "unavailable"
+    if error == "wordlist file is unavailable":
+        return "temporary"
+    if error.startswith(("could not create job wordlist", "job wordlist output")):
+        return "preparation"
+    if error.startswith(("wordlist_profiles", "too many wordlist", "selected wordlists", "merged wordlist exceeds")):
+        return "selection"
+    return "invalid"
+
+
 def _load_wordlist_manifest():
     """Load and minimally validate the registry manifest without exposing paths."""
     try:
         with open(WORDLIST_MANIFEST, encoding="utf-8") as fh:
             manifest = json.load(fh)
-    except (OSError, ValueError) as exc:
-        return _wordlist_error(f"wordlist registry unavailable: {type(exc).__name__}")
+    except FileNotFoundError:
+        return _wordlist_error("registry_missing")
+    except OSError:
+        return _wordlist_error("temporary")
+    except ValueError:
+        return _wordlist_error("registry_invalid")
     if not isinstance(manifest, dict):
         return _wordlist_error("wordlist registry has an invalid profiles list")
     version = manifest.get("version")
@@ -192,8 +235,10 @@ def _inspect_registered_wordlist(profile):
         if unresolved_candidate.is_symlink():
             return _wordlist_error("wordlist profile symlink escapes or is not allowed")
         candidate = unresolved_candidate.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError):
         return _wordlist_error("wordlist file is missing")
+    except OSError:
+        return _wordlist_error("wordlist file is unavailable")
     if candidate == root or root not in candidate.parents:
         return _wordlist_error("wordlist profile escapes the managed root")
     if not candidate.is_file():
@@ -229,8 +274,10 @@ def _validate_wordlist_content(item, *, propagate_io_errors=False):
         if entry_count != profile["entry_count"]:
             return _wordlist_error("wordlist entry count does not match registry metadata")
     except (OSError, UnicodeDecodeError) as exc:
-        if propagate_io_errors and isinstance(exc, OSError):
-            raise
+        if isinstance(exc, OSError):
+            if propagate_io_errors:
+                raise
+            return _wordlist_error("wordlist file is unavailable")
         return _wordlist_error("wordlist file is not valid UTF-8 text")
     return item, ""
 
@@ -290,24 +337,27 @@ def _dashboard_content_valid(path, sha256, entry_count, file_identity):
 def _wordlist_dashboard_status(profile):
     """Check one configured resource independently of scan-time validation."""
     if profile["installation"] == "unavailable":
-        return "unavailable"
-    item, error = _inspect_registered_wordlist(profile)
-    if error in ("wordlist file is missing", "wordlist file is unavailable"):
-        return "unavailable"
-    if error or not profile["entry_count"]:
-        return "invalid"
+        return "unavailable", "unavailable"
     try:
+        item, error = _inspect_registered_wordlist(profile)
+        if error:
+            code = _profile_error_code(error)
+            return ("invalid" if code == "invalid" else "unavailable"), code
+        if not profile["entry_count"]:
+            return "invalid", "invalid"
         info = os.stat(item["path"])
         identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         valid = _dashboard_content_valid(item["path"], profile["sha256"], profile["entry_count"], identity)
+    except FileNotFoundError:
+        return "unavailable", "unavailable"
     except OSError:
-        return "unavailable"
-    return "available" if valid else "invalid"
+        return "unavailable", "temporary"
+    return ("available", None) if valid else ("invalid", "invalid")
 
 
 def public_wordlist_profile(profile):
     """Return profile metadata suitable for API responses; omit filesystem paths."""
-    availability = _wordlist_dashboard_status(profile)
+    availability, issue = _wordlist_dashboard_status(profile)
     return {
         "id": profile["id"],
         "display_name": profile["display_name"],
@@ -320,6 +370,7 @@ def public_wordlist_profile(profile):
         "installation": profile["installation"],
         "installed": availability == "available",
         "availability": availability,
+        **({"issue": issue} if issue else {}),
     }
 
 
@@ -379,8 +430,8 @@ def merge_wordlist_profiles(profile_ids, output_dir):
         if not entry_count:
             return _wordlist_error("merged wordlist contains no entries")
         merge_completed = True
-    except (OSError, UnicodeDecodeError) as exc:
-        return _wordlist_error(f"could not create job wordlist: {type(exc).__name__}")
+    except (OSError, UnicodeDecodeError):
+        return _wordlist_error("could not create job wordlist. Retry or ask an administrator to check access.")
     finally:
         # A failed merge must not leave a partial list for a later job to use.
         # It is safe to unlink because O_EXCL proves this invocation created it.
@@ -1258,7 +1309,8 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordl
 
     merged_wordlist, merge_error = merge_wordlist_profiles(wordlist_profiles, scan_dir)
     if merge_error:
-        append_line(job_id, f"[ERROR] Wordlist preparation failed: {merge_error}")
+        message = _CONFIG_ERRORS[_profile_error_code(merge_error)]
+        append_line(job_id, f"[ERROR] Wordlist preparation failed: {message}")
         set_job_status(job_id, "failed")
         return
     wordlist = merged_wordlist["path"]
@@ -3584,7 +3636,7 @@ def nuclei_update_templates():
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", configuration_errors=_CONFIG_ERRORS)
 
 
 @app.route("/api/scan/subdomains", methods=["POST"])
@@ -3777,10 +3829,13 @@ def download_file():
 @app.route("/api/wordlists/profiles", methods=["GET"])
 def list_wordlist_profiles():
     """List registry metadata without disclosing server filesystem paths."""
-    profiles, error = _load_wordlist_manifest()
-    if error:
-        return jsonify({"error": "Cannot load wordlist profiles. Ask an administrator to check the registry."}), 500
-    return jsonify({"profiles": [public_wordlist_profile(profile) for profile in profiles.values()]})
+    try:
+        profiles, error = _load_wordlist_manifest()
+        if error:
+            return _configuration_error(_profile_error_code(error), 500)
+        return jsonify({"profiles": [public_wordlist_profile(profile) for profile in profiles.values()]})
+    except Exception:
+        return _configuration_error("registry_failure", 500)
 
 
 @app.route("/api/results/subdomains/<domain>")
@@ -3914,10 +3969,13 @@ def start_common_dir_scan():
     # Raw filesystem paths are intentionally unsupported.  Only IDs from the
     # server-owned registry can select a wordlist.
     if "wordlist_path" in data or "wordlist" in data:
-        return jsonify({"error": "wordlists must be selected by registered profile ID"}), 400
-    _resolved_profiles, profile_error = resolve_wordlist_profiles(wordlist_profiles)
+        return _configuration_error("selection")
+    try:
+        _resolved_profiles, profile_error = resolve_wordlist_profiles(wordlist_profiles)
+    except Exception:
+        return _configuration_error("registry_failure", 500)
     if profile_error:
-        return jsonify({"error": profile_error}), 400
+        return _configuration_error(_profile_error_code(profile_error))
 
     if not target_url and not alive_file:
         return jsonify({"error": "url or alive_file is required"}), 400

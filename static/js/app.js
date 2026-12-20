@@ -914,6 +914,8 @@ function wordlistStatus(profile) {
     labels.push('Legacy installation reported · File not verified');
   } else if (availability === 'invalid') {
     labels.push('Invalid — ask an administrator to verify the file and registry entry.');
+  } else if (!installed && profile.issue === 'temporary') {
+    labels.push('Unavailable — retry or ask an administrator to check access.');
   } else if (!installed) {
     labels.push(installation === 'unavailable' ? 'Unavailable · File not checked' :
       'Unavailable — ask an administrator to check installation and access.');
@@ -955,15 +957,38 @@ function renderCommonWordlistProfiles(profiles) {
       readyCount ? 'Select one or more ready profiles.' : 'Ask an administrator to check the wordlist configuration.');
 }
 
-function loadCommonWordlistProfiles() {
-  fetch('/api/wordlists/profiles')
-    .then(response => response.ok ? response.json() : Promise.reject(new Error('profile list unavailable')))
-    .then(payload => renderCommonWordlistProfiles(payload.profiles || []))
-    .catch(() => {
-      renderCommonWordlistProfiles([]);
-      const summary = document.getElementById('common-wordlist-summary');
-      if (summary) summary.textContent = 'Could not verify wordlists. Check your sign-in and reload. If this continues, ask an administrator to check the registry.';
-    });
+let wordlistRequest = 0;
+
+function showWordlistError(code) {
+  if (code !== 'selection') {
+    ++wordlistRequest;
+    renderCommonWordlistProfiles([]);
+  }
+  const summary = document.getElementById('common-wordlist-summary');
+  const messages = JSON.parse(summary?.dataset?.errors || '{}');
+  const message = Object.prototype.hasOwnProperty.call(messages, code) ? messages[code] :
+    'Could not verify wordlists. Check your sign-in and reload. If this continues, ask an administrator to check the registry.';
+  if (summary && code !== 'selection') summary.textContent = message;
+  return message;
+}
+
+async function loadCommonWordlistProfiles() {
+  const request = ++wordlistRequest;
+  renderCommonWordlistProfiles([]);
+  const summary = document.getElementById('common-wordlist-summary');
+  if (summary) summary.textContent = 'Loading wordlist profiles…';
+  try {
+    const response = await fetch('/api/wordlists/profiles');
+    const payload = response.ok ? await response.json() : null;
+    if (request !== wordlistRequest) return;
+    if (!response.ok || !Array.isArray(payload?.profiles) || 'error' in payload) {
+      showWordlistError(response.headers.get('X-Configuration-Error'));
+      return;
+    }
+    renderCommonWordlistProfiles(payload.profiles);
+  } catch {
+    if (request === wordlistRequest) showWordlistError();
+  }
 }
 
 document.addEventListener('DOMContentLoaded', loadCommonWordlistProfiles);
@@ -1026,14 +1051,26 @@ function startCommonDirScan() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: targetUrl, domain: domain, alive_file: aliveFile, wordlist_profiles: wordlistProfiles })
   })
-  .then(r => r.json())
-  .then(data => {
-    if (data.error) { toast(data.error, true); resetCommonBtn(); return; }
+  .then(async response => {
+    const code = response.headers.get('X-Configuration-Error');
+    if (code) {
+      toast(showWordlistError(code), true);
+      resetCommonBtn();
+      return;
+    }
+    const data = await response.json();
+    if (!response.ok || data.error || !data.job_id) {
+      const known = ['Invalid URL.', 'Invalid alive_file path.', 'Invalid target domain.',
+        'Scanner is busy. Please try again later.', 'url or alive_file is required'];
+      toast(known.includes(data.error) ? data.error : showWordlistError(), true);
+      resetCommonBtn();
+      return;
+    }
     state.commonJob = { id: data.job_id, domain, status: 'running' };
     streamCommonJob(data.job_id);
     refreshHistory();
   })
-  .catch(e => { toast('Failed to start scan: ' + e.message, true); resetCommonBtn(); });
+  .catch(() => { toast(showWordlistError(), true); resetCommonBtn(); });
 }
 
 function resetCommonBtn() {
