@@ -786,6 +786,86 @@ def test_dashboard_refresh_rechecks_changed_resources(tmp_path, monkeypatch):
         assert status() == "available"
 
 
+@pytest.fixture
+def dashboard_cache():
+    cache = app._dashboard_content_valid
+    cache.cache_clear()
+    yield cache
+    cache.cache_clear()
+
+
+@pytest.mark.parametrize("failed_mode", ["rb", "r"])
+def test_dashboard_retries_transient_read_failure(tmp_path, monkeypatch, dashboard_cache, failed_mode):
+    profile = _profile("common", "common.txt", b"sample\n")
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [profile])
+    resource = root / "common.txt"
+    resource.write_bytes(b"sample\n")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    real_open = open
+
+    def fail_resource(path, mode="r", **kwargs):
+        if Path(path) == resource and mode == failed_mode:
+            raise PermissionError("private fixture detail")
+        return real_open(path, mode, **kwargs)
+
+    with app.app.test_client() as client:
+        def listing():
+            response = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer fixture-token"})
+            assert response.status_code == 200
+            assert "private fixture detail" not in response.text
+            return response.get_json()["profiles"][0]
+
+        with patch.object(app, "open", fail_resource, create=True):
+            row = listing()
+            assert row["availability"] == "unavailable" and row["installed"] is False
+            assert dashboard_cache.cache_info().currsize == 0
+        assert listing()["availability"] == "available"
+        assert listing()["installed"] is True
+        assert dashboard_cache.cache_info().hits == 1
+
+
+def test_dashboard_cache_metadata_and_policy(tmp_path, monkeypatch, dashboard_cache):
+    profile = _profile("common", "common.txt", b"sample\n")
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [profile])
+    resource = root / "common.txt"
+    resource.write_bytes(b"sample\n")
+
+    def refresh(**changes):
+        record = dict(profile, **changes)
+        Path(app.WORDLIST_MANIFEST).write_text(json.dumps({"version": 1, "profiles": [record]}))
+        profiles, error = app._load_wordlist_manifest()
+        assert not error
+        return app.public_wordlist_profile(profiles["common"])
+
+    assert refresh()["installed"]
+    disabled = refresh(enabled=False)
+    assert disabled["enabled"] is False and disabled["installed"] is True
+    assert refresh()["enabled"] is True
+    assert dashboard_cache.cache_info().misses == 1
+    assert refresh(sha256="0" * 64)["availability"] == "invalid"
+    assert refresh(entry_count=2)["availability"] == "invalid"
+    assert dashboard_cache.cache_info().misses == 3
+    assert refresh()["installed"]
+    resource.write_bytes(b"edited\n")
+    os.utime(resource, (1000000000, 1000000000))
+    assert refresh()["availability"] == "invalid"
+    resource.write_bytes(b"\xff")
+    assert refresh()["availability"] == refresh()["availability"] == "invalid"
+    assert dashboard_cache.cache_info().misses == 5
+
+
+def test_dashboard_cache_evicts_oldest_verdict(tmp_path, dashboard_cache):
+    resource = tmp_path / "sample.txt"
+    resource.write_bytes(b"sample\n")
+    digest = hashlib.sha256(resource.read_bytes()).hexdigest()
+    for count in range(1, 130):
+        assert dashboard_cache(str(resource), digest, count, ()) == (count == 1)
+    info = dashboard_cache.cache_info()
+    assert info.currsize == info.maxsize == 128
+    assert dashboard_cache(str(resource), digest, 1, ())
+    assert dashboard_cache.cache_info().misses == 130
+
+
 def test_dashboard_registry_failure_is_redacted(tmp_path, monkeypatch):
     monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
     monkeypatch.setattr(app, "WORDLIST_MANIFEST", str(tmp_path / "private-registry.json"))

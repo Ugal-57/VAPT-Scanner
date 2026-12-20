@@ -209,7 +209,7 @@ def _inspect_registered_wordlist(profile):
     return {"profile": profile, "path": str(candidate), "size": size}, ""
 
 
-def _validate_wordlist_content(item):
+def _validate_wordlist_content(item, *, propagate_io_errors=False):
     """Verify text, SHA-256 and declared non-empty entry count without loading it all."""
     profile = item["profile"]
     try:
@@ -228,7 +228,9 @@ def _validate_wordlist_content(item):
             return _wordlist_error("wordlist integrity check failed")
         if entry_count != profile["entry_count"]:
             return _wordlist_error("wordlist entry count does not match registry metadata")
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError) as exc:
+        if propagate_io_errors and isinstance(exc, OSError):
+            raise
         return _wordlist_error("wordlist file is not valid UTF-8 text")
     return item, ""
 
@@ -280,7 +282,8 @@ def resolve_wordlist_profiles(profile_ids=None):
 def _dashboard_content_valid(path, sha256, entry_count, file_identity):
     """Cache only a verdict. File identity invalidates it on edits or replacement."""
     item = {"path": path, "profile": {"sha256": sha256, "entry_count": entry_count}}
-    _, error = _validate_wordlist_content(item)
+    # lru_cache stores returned verdicts only. Let transient I/O errors escape.
+    _, error = _validate_wordlist_content(item, propagate_io_errors=True)
     return not error
 
 
@@ -295,10 +298,10 @@ def _wordlist_dashboard_status(profile):
         return "invalid"
     try:
         info = os.stat(item["path"])
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        valid = _dashboard_content_valid(item["path"], profile["sha256"], profile["entry_count"], identity)
     except OSError:
         return "unavailable"
-    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    valid = _dashboard_content_valid(item["path"], profile["sha256"], profile["entry_count"], identity)
     return "available" if valid else "invalid"
 
 
