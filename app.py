@@ -6,7 +6,8 @@ with real-time SSE streaming and job management.
 """
 
 import ipaddress
-from functools import lru_cache
+from contextlib import contextmanager
+from functools import lru_cache, wraps
 import os
 import re
 import shutil
@@ -32,6 +33,8 @@ import queue
 import xml.etree.ElementTree as ET
 from flask import Flask, request, jsonify, render_template, Response, send_file
 from flask_cors import CORS
+from werkzeug.exceptions import BadRequest, HTTPException, UnsupportedMediaType
+from scripts.config_json import unique_fields
 from ip_pinning_proxy import PinningProxyServer
 
 try:
@@ -70,14 +73,14 @@ def require_api_token():
         
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Bearer "):
-        print(f"[!] Authentication failed for request {request.path} (missing token)")
+        print("[!] Authentication failed (missing token)")
         return jsonify({"error": "Unauthorized"}), 401
         
     provided_token = auth_header[7:].strip()
     
     # Constant-time comparison
     if not hmac.compare_digest(provided_token.encode('utf-8'), expected_token.encode('utf-8')):
-        print(f"[!] Authentication failed for request {request.path} (invalid token)")
+        print("[!] Authentication failed (invalid token)")
         return jsonify({"error": "Unauthorized"}), 401
 
 # --- Graceful Shutdown ---
@@ -121,9 +124,17 @@ WORDLIST_MAX_COMBINED_BYTES = _bounded_int_env("WORDLIST_MAX_COMBINED_BYTES", 10
 WORDLIST_MAX_ENTRIES = _bounded_int_env("WORDLIST_MAX_ENTRIES", 100000, 1, 1000000)
 
 
-def _wordlist_error(message):
-    """Keep wordlist failures safe to return from API and worker code."""
-    return None, message
+class _WordlistError(str):
+    """Preserve diagnostic strings for existing tuple consumers, with a stable public code."""
+
+    def __new__(cls, message, code):
+        error = super().__new__(cls, message)
+        error.code = code
+        return error
+
+
+def _wordlist_error(message, code="invalid"):
+    return None, _WordlistError(message, code)
 
 
 _CONFIG_ERRORS = {
@@ -146,73 +157,57 @@ def _configuration_error(code, status=400):
 
 
 def _profile_error_code(error):
-    if error in _CONFIG_ERRORS:
-        return error
-    if error.startswith("wordlist registry"):
-        return "registry_invalid"
-    if error.startswith("unknown wordlist profile:"):
-        return "missing"
-    if error.startswith("wordlist profile is disabled:"):
-        return "disabled"
-    if error.startswith("wordlist profile is unavailable:") or error == "wordlist file is missing":
-        return "unavailable"
-    if error == "wordlist file is unavailable":
-        return "temporary"
-    if error.startswith(("could not create job wordlist", "job wordlist output")):
-        return "preparation"
-    if error.startswith(("wordlist_profiles", "too many wordlist", "selected wordlists", "merged wordlist exceeds")):
-        return "selection"
-    return "invalid"
+    return error.code if isinstance(error, _WordlistError) else "invalid"
 
 
 def _load_wordlist_manifest():
     """Load and minimally validate the registry manifest without exposing paths."""
     try:
         with open(WORDLIST_MANIFEST, encoding="utf-8") as fh:
-            manifest = json.load(fh)
+            manifest = json.load(fh, object_pairs_hook=unique_fields)
     except FileNotFoundError:
-        return _wordlist_error("registry_missing")
+        return _wordlist_error(_CONFIG_ERRORS["registry_missing"], "registry_missing")
     except OSError:
-        return _wordlist_error("temporary")
-    except ValueError:
-        return _wordlist_error("registry_invalid")
+        return _wordlist_error(_CONFIG_ERRORS["temporary"], "temporary")
+    except (ValueError, RecursionError):
+        return _wordlist_error(_CONFIG_ERRORS["registry_invalid"], "registry_invalid")
     if not isinstance(manifest, dict):
-        return _wordlist_error("wordlist registry has an invalid profiles list")
+        return _wordlist_error("wordlist registry has an invalid profiles list", "registry_invalid")
     version = manifest.get("version")
     if isinstance(version, bool) or not isinstance(version, int):
-        return _wordlist_error("wordlist registry has an invalid version")
+        return _wordlist_error("wordlist registry has an invalid version", "registry_invalid")
     if version != 1:
-        return _wordlist_error("wordlist registry has an unsupported version")
+        return _wordlist_error("wordlist registry has an unsupported version", "registry_invalid")
     if not isinstance(manifest.get("profiles"), list):
-        return _wordlist_error("wordlist registry has an invalid profiles list")
+        return _wordlist_error("wordlist registry has an invalid profiles list", "registry_invalid")
 
     profiles = {}
     required = {"id", "display_name", "description", "category", "path", "source", "sha256", "entry_count", "enabled"}
     for profile in manifest["profiles"]:
         if not isinstance(profile, dict) or not required.issubset(profile):
-            return _wordlist_error("wordlist registry contains an invalid profile")
+            return _wordlist_error("wordlist registry contains an invalid profile", "registry_invalid")
         profile_id = profile["id"]
         if not isinstance(profile_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", profile_id):
-            return _wordlist_error("wordlist registry contains an invalid profile id")
+            return _wordlist_error("wordlist registry contains an invalid profile id", "registry_invalid")
         if profile_id in profiles:
-            return _wordlist_error("wordlist registry contains duplicate profile ids")
+            return _wordlist_error("wordlist registry contains duplicate profile ids", "registry_invalid")
         string_metadata = ("display_name", "description", "category", "path", "source", "sha256")
         if (not all(isinstance(profile[field], str) and profile[field] for field in string_metadata)
                 or not isinstance(profile["enabled"], bool)
                 or isinstance(profile["entry_count"], bool)
                 or not isinstance(profile["entry_count"], int)
                 or profile["entry_count"] < 0):
-            return _wordlist_error("wordlist registry contains invalid profile metadata")
+            return _wordlist_error("wordlist registry contains invalid profile metadata", "registry_invalid")
         storage = profile.get("storage", "builtin")
         installation = profile.get("installation", "built-in" if storage == "builtin" else "installed")
         if storage not in ("builtin", "optional") or installation not in ("built-in", "installed", "unavailable"):
-            return _wordlist_error("wordlist registry contains invalid installation metadata")
+            return _wordlist_error("wordlist registry contains invalid installation metadata", "registry_invalid")
         if storage == "builtin" and installation != "built-in":
-            return _wordlist_error("wordlist registry contains invalid installation metadata")
+            return _wordlist_error("wordlist registry contains invalid installation metadata", "registry_invalid")
         if storage == "optional" and installation == "built-in":
-            return _wordlist_error("wordlist registry contains invalid installation metadata")
+            return _wordlist_error("wordlist registry contains invalid installation metadata", "registry_invalid")
         if "\x00" in profile["path"] or not re.fullmatch(r"[a-fA-F0-9]{64}", profile["sha256"]):
-            return _wordlist_error("wordlist registry contains an invalid profile path or integrity hash")
+            return _wordlist_error("wordlist registry contains an invalid profile path or integrity hash", "registry_invalid")
         normalized = dict(profile)
         normalized["storage"] = storage
         normalized["installation"] = installation
@@ -236,9 +231,9 @@ def _inspect_registered_wordlist(profile):
             return _wordlist_error("wordlist profile symlink escapes or is not allowed")
         candidate = unresolved_candidate.resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError):
-        return _wordlist_error("wordlist file is missing")
+        return _wordlist_error("wordlist file is missing", "unavailable")
     except OSError:
-        return _wordlist_error("wordlist file is unavailable")
+        return _wordlist_error("wordlist file is unavailable", "temporary")
     if candidate == root or root not in candidate.parents:
         return _wordlist_error("wordlist profile escapes the managed root")
     if not candidate.is_file():
@@ -250,7 +245,7 @@ def _inspect_registered_wordlist(profile):
         if size > WORDLIST_MAX_FILE_BYTES:
             return _wordlist_error("wordlist file exceeds the configured size limit")
     except OSError:
-        return _wordlist_error("wordlist file is unavailable")
+        return _wordlist_error("wordlist file is unavailable", "temporary")
     return {"profile": profile, "path": str(candidate), "size": size}, ""
 
 
@@ -277,7 +272,7 @@ def _validate_wordlist_content(item, *, propagate_io_errors=False):
         if isinstance(exc, OSError):
             if propagate_io_errors:
                 raise
-            return _wordlist_error("wordlist file is unavailable")
+            return _wordlist_error("wordlist file is unavailable", "temporary")
         return _wordlist_error("wordlist file is not valid UTF-8 text")
     return item, ""
 
@@ -287,11 +282,11 @@ def resolve_wordlist_profiles(profile_ids=None):
     if profile_ids is None or profile_ids == []:
         profile_ids = list(DEFAULT_WORDLIST_PROFILE_IDS)
     if not isinstance(profile_ids, list) or not all(isinstance(item, str) for item in profile_ids):
-        return _wordlist_error("wordlist_profiles must be a list of profile IDs")
+        return _wordlist_error("wordlist_profiles must be a list of profile IDs", "selection")
     if not profile_ids:
         profile_ids = list(DEFAULT_WORDLIST_PROFILE_IDS)
     if len(profile_ids) > 32:
-        return _wordlist_error("too many wordlist profiles requested")
+        return _wordlist_error("too many wordlist profiles requested", "selection")
 
     profiles, error = _load_wordlist_manifest()
     if error:
@@ -304,18 +299,18 @@ def resolve_wordlist_profiles(profile_ids=None):
         seen_ids.add(profile_id)
         profile = profiles.get(profile_id)
         if not profile:
-            return _wordlist_error(f"unknown wordlist profile: {profile_id}")
+            return _wordlist_error(f"unknown wordlist profile: {profile_id}", "missing")
         if profile["installation"] != "installed" and profile["installation"] != "built-in":
-            return _wordlist_error(f"wordlist profile is unavailable: {profile_id}")
+            return _wordlist_error(f"wordlist profile is unavailable: {profile_id}", "unavailable")
         if not profile["enabled"]:
-            return _wordlist_error(f"wordlist profile is disabled: {profile_id}")
+            return _wordlist_error(f"wordlist profile is disabled: {profile_id}", "disabled")
         item, error = _inspect_registered_wordlist(profile)
         if error:
             return None, error
         inspected.append(item)
     combined_size = sum(item["size"] for item in inspected)
     if combined_size > WORDLIST_MAX_COMBINED_BYTES:
-        return _wordlist_error("selected wordlists exceed the configured combined size limit")
+        return _wordlist_error("selected wordlists exceed the configured combined size limit", "selection")
     resolved = []
     for item in inspected:
         item, error = _validate_wordlist_content(item)
@@ -355,15 +350,27 @@ def _wordlist_dashboard_status(profile):
     return ("available", None) if valid else ("invalid", "invalid")
 
 
+def _public_label(value, fallback=""):
+    """Display fields are single-line labels, never arbitrary nested metadata."""
+    if not isinstance(value, str) or len(value) > 256 or not value.isprintable() or value.startswith(("{", "[")):
+        return fallback
+    token = os.environ.get("SCANNER_API_TOKEN")
+    if (token and token in value) or re.search(
+            r"[/\\]|bearer\s|(?:token|password)\s*[:=]|traceback|permissionerror|runtimeerror|\[errno ",
+            value, re.IGNORECASE):
+        return fallback
+    return value
+
+
 def public_wordlist_profile(profile):
     """Return profile metadata suitable for API responses; omit filesystem paths."""
     availability, issue = _wordlist_dashboard_status(profile)
     return {
-        "id": profile["id"],
-        "display_name": profile["display_name"],
-        "description": profile["description"],
-        "category": profile["category"],
-        "source": profile["source"],
+        "id": _public_label(profile["id"]),
+        "display_name": _public_label(profile["display_name"]),
+        "description": _public_label(profile["description"]),
+        "category": _public_label(profile["category"]),
+        "source": _public_label(profile["source"]),
         "sha256": profile.get("sha256", ""),
         "entry_count": profile["entry_count"],
         "enabled": profile["enabled"],
@@ -384,10 +391,10 @@ def merge_wordlist_profiles(profile_ids, output_dir):
     try:
         output_root = Path(output_dir).resolve(strict=True)
         if not output_root.is_dir():
-            return _wordlist_error("job wordlist output directory is unavailable")
+            return _wordlist_error("job wordlist output directory is unavailable", "preparation")
         output_path = output_root / "merged_wordlist.txt"
         if not is_safe_path(str(output_root), str(output_path)):
-            return _wordlist_error("job wordlist output path is unsafe")
+            return _wordlist_error("job wordlist output path is unsafe", "preparation")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -413,12 +420,12 @@ def merge_wordlist_profiles(profile_ids, output_dir):
                         if not entry or entry in seen_entries:
                             continue
                         if entry_count >= WORDLIST_MAX_ENTRIES:
-                            return _wordlist_error("merged wordlist exceeds the configured entry limit")
+                            return _wordlist_error("merged wordlist exceeds the configured entry limit", "selection")
                         encoded_entry = (entry + "\n").encode("utf-8")
                         if total_output_bytes + len(encoded_entry) > WORDLIST_MAX_FILE_BYTES:
-                            return _wordlist_error("merged wordlist exceeds the configured size limit")
+                            return _wordlist_error("merged wordlist exceeds the configured size limit", "selection")
                         if total_output_bytes + len(encoded_entry) > WORDLIST_MAX_COMBINED_BYTES:
-                            return _wordlist_error("merged wordlist exceeds the configured combined size limit")
+                            return _wordlist_error("merged wordlist exceeds the configured combined size limit", "selection")
                         seen_entries.add(entry)
                         output_file.write(entry + "\n")
                         total_output_bytes += len(encoded_entry)
@@ -431,7 +438,7 @@ def merge_wordlist_profiles(profile_ids, output_dir):
             return _wordlist_error("merged wordlist contains no entries")
         merge_completed = True
     except (OSError, UnicodeDecodeError):
-        return _wordlist_error("could not create job wordlist. Retry or ask an administrator to check access.")
+        return _wordlist_error("could not create job wordlist. Retry or ask an administrator to check access.", "preparation")
     finally:
         # A failed merge must not leave a partial list for a later job to use.
         # It is safe to unlink because O_EXCL proves this invocation created it.
@@ -2280,13 +2287,6 @@ def _nuclei_safe_values(value):
     return True
 
 
-def _unique_approval_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate approval field")
-    return fields
-
-
 def _read_custom_approval(item):
     """Only exact, typed decisions for this ID and content can grant approval."""
     template_id = item["id"]
@@ -2295,7 +2295,7 @@ def _read_custom_approval(item):
         return
     try:
         with open(os.path.join(NUCLEI_METADATA_DIR, template_id + ".json"), encoding="utf-8") as fh:
-            meta = json.load(fh, object_pairs_hook=_unique_approval_fields)
+            meta = json.load(fh, object_pairs_hook=unique_fields)
     except FileNotFoundError:
         # A new upload has no administrative decision yet.
         item["approval_issue"] = "missing"
@@ -3490,22 +3490,100 @@ def _custom_approval_status(item):
     return "invalid"
 
 
+def _administrative_body(*, allow_empty=False):
+    raw = request.get_data()
+    if not raw:
+        if allow_empty:
+            return {}
+        raise BadRequest()
+    if not request.is_json:
+        raise UnsupportedMediaType()
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise BadRequest() from None
+    if not isinstance(data, dict):
+        raise BadRequest()
+    return data
+
+
+def _administrative_id():
+    # The route is the decision. Additional flags must not override it.
+    data = _administrative_body()
+    template_id = data.get("id")
+    if (set(data) != {"id"} or not isinstance(template_id, str) or not template_id.strip()
+            or not template_id.isprintable() or "/" in template_id or "\\" in template_id):
+        raise BadRequest()
+    return template_id
+
+
+def _template_endpoint(view):
+    """Keep exceptions and request contents out of configuration responses and logs."""
+    @wraps(view)
+    def guarded(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except UnsupportedMediaType:
+            return jsonify(error="Send a JSON object with Content-Type application/json."), 415
+        except BadRequest:
+            return jsonify(error="Check the JSON object and supply only the required fields once."), 400
+        except HTTPException as exc:
+            return jsonify(error="Check the request format and size."), exc.code
+        except Exception:
+            # Final API boundary. Never log exception arguments or administrative input.
+            logger.error("Configuration operation failed in %s", view.__name__)
+            return jsonify(error="Configuration operation failed. Retry or contact an administrator."), 500
+    return guarded
+
+
+def _public_provenance():
+    provenance = nuclei_template_provenance()
+    ref = _public_label(provenance.get("ref"), None)
+    commit = _public_label(provenance.get("commit"), None)
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-fA-F0-9]{7,64}", commit):
+        commit = None
+    return {"official_template_ref": ref, "official_template_commit": commit,
+            "official_template_provenance_verified": bool(ref and commit and provenance.get("verified") is True)}
+
+
+def _public_template(item):
+    public = {key: item[key] for key in ("source", "sha256", "approved", "enabled", "approval_hash")}
+    public.update(id=_public_label(item["id"]), name=_public_label(item["name"], "Unnamed template"),
+                  unsafe_reason="Restricted by policy" if item.get("unsafe_reason") else None)
+    if item["source"] == "custom":
+        public["approval_status"] = _custom_approval_status(item)
+        if item.get("approval_issue"):
+            public["approval_issue"] = item["approval_issue"]
+    return public
+
+
+def _public_preview(selection):
+    # Do not serialize internal paths, raw evidence or nested technology input.
+    result = {key: selection[key] for key in ("applicable_count", "cve_candidate_count", "web_budget")}
+    for group in ("selected", "skipped", "budget_excluded"):
+        result[group] = [
+            {key: _public_label(row[key]) for key in ("id", "category", "source", "severity", "applicability")
+             if key in row} for row in selection[group]
+        ]
+    return result
+
+
 @app.route("/api/nuclei/status")
+@_template_endpoint
 def nuclei_status():
     binary = shutil.which(NUCLEI_BINARY)
     version = ""
     if binary:
         try:
-            version = subprocess.check_output([NUCLEI_BINARY, "-version"], text=True, stderr=subprocess.STDOUT, timeout=5).strip()
-        except Exception:
+            output = subprocess.check_output([NUCLEI_BINARY, "-version"], text=True, stderr=subprocess.STDOUT, timeout=5)
+            match = re.search(r"\bv?\d+\.\d+\.\d+\b", output)
+            version = match.group() if match else "unavailable"
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             version = "unavailable"
-    provenance = nuclei_template_provenance()
     inventory = nuclei_template_inventory(refresh_custom=True)
-    return jsonify({"available": bool(binary), "binary": binary, "version": version,
+    return jsonify({"available": bool(binary), "binary": "nuclei" if binary else None, "version": version,
                     "official_templates": os.path.isdir(NUCLEI_OFFICIAL_TEMPLATES_DIR),
-                    "official_template_ref": provenance.get("ref"),
-                    "official_template_commit": provenance.get("commit"),
-                    "official_template_provenance_verified": bool(provenance.get("verified")),
+                    **_public_provenance(),
                     "custom_templates": os.path.isdir(NUCLEI_CUSTOM_TEMPLATES_DIR),
                     "template_count": len(inventory),
                     "custom_approved_count": sum(1 for x in inventory if x["source"] == "custom" and _custom_approval_status(x) == "approved")})
@@ -3526,28 +3604,27 @@ def nuclei_profiles():
 
 
 @app.route("/api/nuclei/templates")
+@_template_endpoint
 def nuclei_templates():
     inventory = nuclei_template_inventory(request.args.get("refresh") == "1", refresh_custom=True)
-    templates = []
-    for item in inventory:
-        row = {k: v for k, v in item.items() if k != "path"}
-        if item["source"] == "custom":
-            row["approval_status"] = _custom_approval_status(item)
-        templates.append(row)
-    provenance = nuclei_template_provenance()
-    return jsonify(templates=templates, official_template_ref=provenance.get("ref"),
-                   official_template_commit=provenance.get("commit"),
-                   official_template_provenance_verified=provenance.get("verified") is True), 200, {"Cache-Control": "no-store"}
+    templates = [_public_template(item) for item in inventory]
+    return jsonify(templates=templates, **_public_provenance()), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/api/nuclei/templates/preview", methods=["POST"])
+@_template_endpoint
 def nuclei_preview():
-    data = request.get_json() or {}
-    profile = str(data.get("profile", "full")).lower()
+    data = _administrative_body()
+    if (not isinstance(data.get("profile", "full"), str)
+            or not isinstance(data.get("technologies", []), (str, list, dict))):
+        raise BadRequest()
+    profile = data.get("profile", "full").lower()
     if profile not in NUCLEI_PROFILES:
         return jsonify({"error": "invalid Nuclei profile"}), 400
     config = NUCLEI_PROFILES[profile]
-    return jsonify(select_nuclei_templates(config["categories"], data.get("technologies", []), web_budget=config.get("web_budget")))
+    selection = select_nuclei_templates(config["categories"], data.get("technologies", []),
+                                        web_budget=config.get("web_budget"))
+    return jsonify(_public_preview(selection))
 
 
 @app.route("/api/nuclei/scan", methods=["POST"])
@@ -3594,7 +3671,20 @@ def nuclei_cancel(job_id):
     return stop_job(job_id)
 
 
+@contextmanager
+def _staged_configuration(destination, content):
+    """Stage beside the target for atomic replacement, outside the YAML inventory."""
+    staged = tempfile.NamedTemporaryFile(dir=os.path.dirname(destination), suffix=".tmp", delete=False)
+    try:
+        with staged:
+            staged.write(content)
+        yield staged.name
+    finally:
+        Path(staged.name).unlink(missing_ok=True)
+
+
 @app.route("/api/nuclei/templates/upload", methods=["POST"])
+@_template_endpoint
 def nuclei_upload_template():
     uploaded = request.files.get("template")
     if not uploaded or not uploaded.filename or not uploaded.filename.lower().endswith((".yaml", ".yml")):
@@ -3606,7 +3696,7 @@ def nuclei_upload_template():
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
         return jsonify({"error": "invalid template filename"}), 400
     if yaml is None:
-        return jsonify({"error": "PyYAML is unavailable"}), 503
+        return jsonify({"error": "Template processing is unavailable."}), 503
     try:
         doc = yaml.safe_load(content.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError):
@@ -3616,19 +3706,17 @@ def nuclei_upload_template():
     os.makedirs(NUCLEI_CUSTOM_TEMPLATES_DIR, exist_ok=True)
     os.makedirs(NUCLEI_METADATA_DIR, exist_ok=True)
     path = os.path.join(NUCLEI_CUSTOM_TEMPLATES_DIR, name)
-    with open(path, "wb") as fh:
-        fh.write(content)
-    item = _nuclei_item_from_yaml(path, "custom")
-    if not item or item.get("unsafe_reason"):
-        os.unlink(path)
-        return jsonify({"error": (item or {}).get("unsafe_reason", "unsafe template")}), 400
+    with _staged_configuration(path, content) as staged:
+        item = _nuclei_item_from_yaml(staged, "custom")
+        if not item or item.get("unsafe_reason"):
+            return jsonify({"error": "Template rejected by policy."}), 400
+        os.replace(staged, path)
     _nuclei_inventory_cache["items"] = []
-    return jsonify({"template": {k: v for k, v in item.items() if k != "path"}, "approval_required": True}), 201
+    return jsonify({"template": _public_template(item), "approval_required": True}), 201
 
 
 def _nuclei_custom_action(action):
-    data = request.get_json() or {}
-    template_id = str(data.get("id", ""))
+    template_id = _administrative_id()
     item = next((x for x in nuclei_template_inventory(True) if x["source"] == "custom" and x["id"] == template_id), None)
     if not item:
         return jsonify({"error": "custom template not found"}), 404
@@ -3648,12 +3736,15 @@ def _nuclei_custom_action(action):
         if action == "reject": approved, enabled = False, False
         if action == "disable": enabled = False
         meta = {"id": template_id, "sha256": item["sha256"], "approved": approved, "enabled": enabled, "updated_at": datetime.now().isoformat()}
-        with open(meta_path, "w") as fh: json.dump(meta, fh)
+        # Publish a complete decision or leave the previous record intact.
+        with _staged_configuration(meta_path, json.dumps(meta).encode("utf-8")) as staged:
+            os.replace(staged, meta_path)
     _nuclei_inventory_cache["items"] = []
     return jsonify({"ok": True, "action": action})
 
 
 @app.route("/api/nuclei/templates/<action>", methods=["POST"])
+@_template_endpoint
 def nuclei_template_action(action):
     if action not in ("approve", "reject", "enable", "disable", "delete"):
         return jsonify({"error": "unsupported template action"}), 400
@@ -3661,23 +3752,27 @@ def nuclei_template_action(action):
 
 
 @app.route("/api/nuclei/templates/validate", methods=["POST"])
+@_template_endpoint
 def nuclei_validate_template():
-    data = request.get_json() or {}
-    item = next((x for x in nuclei_template_inventory(True) if x["source"] == "custom" and x["id"] == str(data.get("id", ""))), None)
+    template_id = _administrative_id()
+    item = next((x for x in nuclei_template_inventory(True) if x["source"] == "custom" and x["id"] == template_id), None)
     if not item:
         return jsonify({"error": "custom template not found"}), 404
     if item.get("unsafe_reason"):
-        return jsonify({"valid": False, "error": item["unsafe_reason"]}), 400
+        return jsonify({"valid": False, "error": "Template rejected by policy."}), 400
     try:
         check = subprocess.run([NUCLEI_BINARY, "-validate", "-t", item["path"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=False)
-        return jsonify({"valid": check.returncode == 0, "output": check.stdout[-4000:]})
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return jsonify({"valid": False, "error": type(exc).__name__}), 503
+        return jsonify({"valid": check.returncode == 0, "output": "Validation passed." if check.returncode == 0 else "Validation failed."})
+    except (OSError, subprocess.TimeoutExpired):
+        return jsonify({"valid": False, "error": "Validation unavailable. Retry later."}), 503
 
 
 @app.route("/api/nuclei/templates/update", methods=["POST"])
+@_template_endpoint
 def nuclei_update_templates():
     """Operator-controlled update: fixed upstream, pinned ref, staged then installed."""
+    if _administrative_body(allow_empty=True):
+        raise BadRequest()
     stage = os.path.join(tempfile.gettempdir(), f"nuclei-templates-{uuid.uuid4().hex}")
     try:
         subprocess.run(["git", "clone", "--depth", "1", "--branch", NUCLEI_TEMPLATES_REF, "https://github.com/projectdiscovery/nuclei-templates.git", stage], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, check=True)
@@ -3686,7 +3781,7 @@ def nuclei_update_templates():
         if shutil.which(NUCLEI_BINARY):
             check = subprocess.run([NUCLEI_BINARY, "-validate", "-t", stage], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, check=False)
             if check.returncode != 0:
-                return jsonify({"error": "Nuclei rejected staged templates", "output": check.stdout[-4000:]}), 400
+                return jsonify({"error": "Nuclei rejected staged templates", "output": "Validation failed."}), 400
         current = NUCLEI_OFFICIAL_TEMPLATES_DIR
         backup = current + ".previous"
         if os.path.exists(backup): shutil.rmtree(backup)
@@ -3702,10 +3797,10 @@ def nuclei_update_templates():
             raise
         if os.path.exists(backup): shutil.rmtree(backup)
         _nuclei_inventory_cache["items"] = []
-        logger.info("Nuclei official templates updated ref=%s", NUCLEI_TEMPLATES_REF)
-        return jsonify({"ok": True, "revision": NUCLEI_TEMPLATES_REF, "updated_at": datetime.now().isoformat()})
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        return jsonify({"error": f"template update failed: {type(exc).__name__}"}), 502
+        logger.info("Nuclei official templates updated")
+        return jsonify({"ok": True, "revision": _public_label(NUCLEI_TEMPLATES_REF), "updated_at": datetime.now().isoformat()})
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return jsonify({"error": "Template update failed. Retry later."}), 502
     finally:
         if os.path.isdir(stage): shutil.rmtree(stage, ignore_errors=True)
 

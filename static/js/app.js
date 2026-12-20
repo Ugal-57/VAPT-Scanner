@@ -903,12 +903,14 @@ function wordlistStatus(profile) {
     typeof enabled === 'boolean' && typeof installed === 'boolean' &&
     (declared || (legacy && !('installation' in profile))) &&
     (installation !== 'unavailable' || !installed) &&
+    (!installed || (profile.issue == null && (!('entry_count' in profile) ||
+      (Number.isSafeInteger(profile.entry_count) && profile.entry_count > 0)))) &&
     (legacy ||
       ['available', 'invalid', 'unavailable'].includes(availability) &&
       installed === (availability === 'available') &&
       (installation !== 'unavailable' || availability === 'unavailable'));
   if (!consistent) {
-    labels.push('Invalid or conflicting status — reload or ask an administrator to check the registry.');
+    labels.push('Invalid or conflicting status — refresh or ask an administrator to check the registry.');
     if (availability === 'unavailable') labels.push('Unavailable');
   } else if (legacy && installed) {
     labels.push('Legacy installation reported · File not verified');
@@ -952,9 +954,13 @@ function renderCommonWordlistProfiles(profiles, selected = null) {
     container.append(label);
   });
   const unverified = commonWordlistProfiles.length - readyCount;
+  if (!profiles.length) {
+    summary.textContent = '0 configured · 0 ready. Ask an administrator to add profiles, then refresh.';
+    return;
+  }
   summary.textContent = `${profiles.length} configured · ${readyCount} ready. ` +
     (unverified ? `${unverified} selectable legacy profiles lack file verification.` :
-      readyCount ? 'Select one or more ready profiles.' : 'Ask an administrator to check the wordlist configuration.');
+      readyCount ? 'Profiles are checked individually. Combined limits are checked when you submit.' : 'Ask an administrator to check the wordlist configuration.');
 }
 
 let wordlistRequest = 0;
@@ -1526,7 +1532,13 @@ function renderNucleiResult(status, result) {
 function uploadNucleiTemplate() {
   const input = document.getElementById('nuclei-template-file'); if (!input.files.length) return toast('Choose a YAML template first.', true);
   const fd = new FormData(); fd.append('template', input.files[0]);
-  fetch('/api/nuclei/templates/upload', {method:'POST', body:fd}).then(r=>r.json().then(x=>({ok:r.ok,x}))).then(({ok,x})=>{ if(!ok) throw new Error(x.error); toast('Template uploaded; approval is required.'); loadNucleiTemplates(); }).catch(e=>toast(e.message,true));
+  fetch('/api/nuclei/templates/upload', {method:'POST', body:fd})
+    .then(async response => {
+      if (!response.ok || (await response.json()).approval_required !== true) throw new Error();
+      toast('Template uploaded; approval is required.');
+      loadNucleiTemplates();
+    })
+    .catch(() => toast('Upload failed. Check the template format, size and your access.', true));
 }
 let catalogRequest = 0;
 

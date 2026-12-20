@@ -100,6 +100,7 @@ def test_sensitive_single_target_executes_analyzer_against_controlled_http_vhost
         app.run_dirscan_script(job_id, "", "localhost", f"http://localhost:{server.server_port}")
     finally:
         server.shutdown()
+        server.server_close()
     assert app.jobs[job_id]["status"] == "completed"
     assert app.jobs[job_id]["result"]["hosts_audited"] == 1
     assert any("localhost" in host for host in seen_hosts if host)
@@ -136,6 +137,7 @@ def test_sensitive_single_target_executes_https_with_hostname_sni(tmp_path, monk
         app.run_dirscan_script(job_id, "", "localhost", f"https://localhost:{server.server_port}")
     finally:
         server.shutdown()
+        server.server_close()
     assert app.jobs[job_id]["status"] == "completed"
     assert seen["sni"] == "localhost"
     assert seen["host"] == f"localhost:{server.server_port}"
@@ -896,6 +898,10 @@ def test_dashboard_renderer_with_local_dom_stub():
         renderCommonWordlistProfiles([legacy]);
         assert.equal(rows[0].box.checked, true);
         assert.match(summary.textContent, /0 ready.*unverified|0 ready.*lack file verification/);
+        for (const change of [{enabled:'true'}, {enabled:1}, {installed:'false'}, {installed:1}]) {
+          renderCommonWordlistProfiles([{...legacy, ...change}]);
+          assert(rows[0].box.disabled && !rows[0].box.checked);
+        }
         const valid = {...legacy, installation:'built-in', availability:'available'};
         const mixed = [valid, {...valid,id:'off',enabled:false},
           {...valid,id:'missing',installation:'installed',installed:false,availability:'unavailable'},
@@ -904,6 +910,7 @@ def test_dashboard_renderer_with_local_dom_stub():
         renderCommonWordlistProfiles(mixed);
         assert.equal(rows.length, 4);
         assert.match(summary.textContent, /4 configured · 1 ready/);
+        assert.match(summary.textContent, /checked individually.*Combined limits/);
         assert.equal(rows[0].box.checked,true);
         assert.match(rows[0].text,/Enabled.*built-in.*File available and validated/);
         assert.match(rows[1].text,/Disabled.*File available and validated/);
@@ -912,7 +919,8 @@ def test_dashboard_renderer_with_local_dom_stub():
         assert(rows.slice(1).every(row=>row.box.disabled));
         for (const change of [{enabled:'false'}, {enabled:undefined}, {installed:1},
           {installed:undefined}, {installed:false}, {installation:'unavailable'},
-          {installation:null}, {availability:null}, {availability:''}, {availability:'unknown'}]) {
+          {installation:null}, {availability:null}, {availability:''}, {availability:'unknown'},
+          {issue:'temporary'}, {entry_count:0}, {entry_count:'1'}]) {
           renderCommonWordlistProfiles([{...valid,...change}]);
           assert(rows[0].box.disabled && !rows[0].box.checked);
           assert.match(summary.textContent,/0 ready/);
@@ -928,6 +936,7 @@ def test_dashboard_renderer_with_local_dom_stub():
         assert.match(summary.textContent, /3 configured · 0 ready/);
         renderCommonWordlistProfiles([]);
         assert.equal(rows.length, 0);
+        assert.match(summary.textContent, /0 configured · 0 ready/);
     """], check=True)
 
 
@@ -1315,3 +1324,114 @@ def test_dashboard_manual_refresh_preserves_selection(change):
           }
         })().catch(error=>{console.error(error);process.exitCode=1});
     """, change], check=True)
+
+
+@pytest.mark.parametrize("case", [
+    "conflicting", "identical", "id", "hash", "top", "nested", "multiple", "escaped", "record_id",
+])
+def test_registry_ambiguous_json_rejected_before_writes(tmp_path, monkeypatch, capsys, case):
+    importer = _load_seclists_importer()
+    importer.PROFILES = (("sample", "sample.txt", "Sample", "test"),)
+    (tmp_path / "sample.txt").write_bytes(b"sample\n")
+    destination = tmp_path / "destination"
+    registry = tmp_path / "registry.json"
+    row = json.dumps(_profile("sample", "sample.txt", b"sample\n", enabled=True))
+    extra = {
+        "conflicting": '"enabled":false,',
+        "identical": '"enabled":true,',
+        "id": '"id":"private-marker",',
+        "hash": '"sha256":"private-marker",',
+        "nested": '"details":{"nested":[{"a":1,"a":2}]},',
+        "escaped": r'"en\u0061bled":false,',
+        "multiple": '"enabled":false,',
+    }.get(case, "")
+    records = "{" + extra + row[1:]
+    if case == "multiple":
+        records += "," + records.replace('"id": "sample"', '"id": "other"')
+    elif case == "record_id":
+        records += "," + records
+    raw = ('{"version":1,' + ('"version":1,' if case == "top" else "") +
+           '"profiles":[' + records + ']}').encode()
+    registry.write_bytes(raw)
+    monkeypatch.setattr(app, "WORDLIST_MANIFEST", str(registry))
+    monkeypatch.setenv("SCANNER_API_TOKEN", "test-token")
+    with app.app.test_client() as client:
+        response = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer test-token"})
+    rc = importer.run(tmp_path, destination, registry)
+    assert (response.status_code, rc, destination.exists(), registry.read_bytes() == raw) == (500, 1, False, True)
+    assert response.headers["X-Configuration-Error"] == "registry_invalid"
+    assert "private-marker" not in response.text + capsys.readouterr().err
+
+
+def test_dashboard_private_metadata_and_path_labels(tmp_path, monkeypatch):
+    profile = _profile("sample", "sample.txt", b"PRIVATE_MARKER\n", description="/private/path",
+                       display_name="Bearer fixture-token", source=r"C:\private\file",
+                       source_directory="/private/path", metadata={"internal": "PRIVATE_MARKER"})
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [profile])
+    (root / "sample.txt").write_bytes(b"PRIVATE_MARKER\n")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    response = app.app.test_client().get("/api/wordlists/profiles",
+                                         headers={"Authorization": "Bearer fixture-token"})
+    assert response.status_code == 200
+    assert response.json["profiles"][0]["availability"] == "available"
+    for secret in ("PRIVATE_MARKER", "private", "fixture-token", str(root)):
+        assert secret not in response.text + str(response.headers)
+
+
+def test_dashboard_concurrent_registry_updates_and_empty_state(tmp_path, monkeypatch, dashboard_cache):
+    from concurrent.futures import ThreadPoolExecutor
+
+    profile = _profile("common", "common.txt", b"sample\n")
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [profile])
+    (root / "common.txt").write_bytes(b"sample\n")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    registry = Path(app.WORDLIST_MANIFEST)
+
+    def listing():
+        with app.app.test_client() as client:
+            return client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer fixture-token"})
+
+    assert listing().json["profiles"][0]["enabled"] is True
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for enabled in (False, True):
+            profile["enabled"] = enabled
+            registry.write_text(json.dumps({"version": 1, "profiles": [profile]}))
+            responses = [pool.submit(listing) for _ in range(32)]
+            for future in responses:
+                row, = future.result().json["profiles"]
+                assert row["enabled"] is enabled and row["availability"] == "available"
+            assert bool(app.resolve_wordlist_profiles(["common"])[0]) is enabled
+    assert dashboard_cache.cache_info().misses == 1 and dashboard_cache.cache_info().hits == 64
+    registry.write_text('{"version":1,"profiles":[]}')
+    assert listing().json == {"profiles": []}
+    registry.unlink()
+    assert listing().headers["X-Configuration-Error"] == "registry_missing"
+
+
+def test_dashboard_one_invalid_record_blocks_listing(tmp_path, monkeypatch):
+    valid = _profile("common", "common.txt", b"sample\n")
+    invalid = dict(valid, id="other", enabled="false")
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [valid, invalid])
+    (root / "common.txt").write_bytes(b"sample\n")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    response = app.app.test_client().get("/api/wordlists/profiles",
+                                         headers={"Authorization": "Bearer fixture-token"})
+    assert response.status_code == 500
+    assert response.headers["X-Configuration-Error"] == "registry_invalid"
+    assert "profiles" not in response.json
+    assert app.resolve_wordlist_profiles(["common"])[0] is None
+
+
+def test_dashboard_error_category_independent_of_message():
+    for code, state in [("temporary", "unavailable"), ("unavailable", "unavailable"), ("invalid", "invalid")]:
+        with patch.object(app, "_inspect_registered_wordlist",
+                          return_value=app._wordlist_error("same internal diagnostic", code)):
+            assert app._wordlist_dashboard_status({"installation": "installed"}) == (state, code)
+
+
+def test_dashboard_builtin_examples_have_no_fixed_remainder():
+    import re
+    page = Path(__file__).parent.joinpath("templates/index.html").read_text(encoding="utf-8")
+    examples = page.split("BUILT-IN PROFILE EXAMPLES", 1)[1].split("</div>", 2)[1]
+    assert "/admin" in examples
+    assert not re.search(r"\+\s*[\d,]+\s+more", examples)

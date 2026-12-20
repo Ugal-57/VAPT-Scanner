@@ -13,6 +13,15 @@ from unittest.mock import patch
 
 import host_mapping_sync
 
+# This module must also collect on its own in the minimal offline environment.
+if "flask_cors" not in sys.modules:
+    import importlib.util
+    if importlib.util.find_spec("flask_cors") is None:
+        import types
+        cors = types.ModuleType("flask_cors")
+        cors.CORS = lambda *args, **kwargs: None
+        sys.modules["flask_cors"] = cors
+
 
 def test_host_file_parser_filters_loopback_comments_duplicates_and_supports_ipv6(tmp_path):
     source = tmp_path / "hosts"
@@ -55,7 +64,12 @@ def test_nmap_uses_dns_for_hostname_but_disables_it_for_literal_ip():
 
 def test_resolution_diagnostic_reports_literal_ip_without_dns():
     app = __import__("app")
-    result = app.resolve_hostname_diagnostic("10.10.10.10")
+    with patch.object(socket, "getaddrinfo", side_effect=AssertionError("unexpected DNS")) as dns, \
+            patch.object(socket, "create_connection", side_effect=ConnectionRefusedError()) as connect:
+        result = app.resolve_hostname_diagnostic("10.10.10.10")
+    dns.assert_not_called()
+    assert [call.args[0] for call in connect.call_args_list] == [("10.10.10.10", 80), ("10.10.10.10", 443)]
+    assert all(check["error_category"] == "connection_refused" for check in result["protocol_results"].values())
     assert result["resolved_ips"] == ["10.10.10.10"]
     assert result["resolution_source"] == "literal IP target"
 
@@ -90,6 +104,7 @@ def test_resolution_diagnostic_uses_get_and_preserves_http_host_header():
         result = app.resolve_hostname_diagnostic(f"http://localhost:{server.server_port}")
     finally:
         server.shutdown()
+        server.server_close()
     check = result["protocol_results"]["http"]
     assert result["status"] == "REACHABLE"
     assert check["http_status"] == 200
@@ -139,6 +154,7 @@ def test_https_probe_preserves_sni_with_controlled_tls_server(tmp_path, monkeypa
         result = app.resolve_hostname_diagnostic(f"https://localhost:{server.server_port}")
     finally:
         server.shutdown()
+        server.server_close()
     check = result["protocol_results"]["https"]
     assert result["status"] == "REACHABLE"
     assert check["tls_sni_status"] == "verified_handshake"

@@ -433,6 +433,16 @@ Older API responses without `availability` use Boolean `enabled` and `installed`
 for selection. These profiles are shown as unverified and excluded from the
 ready count. Conflicting or malformed status fields disable selection.
 
+**Refresh profiles** reloads configuration without changing tabs or results.
+The dashboard preserves eligible selections by ID and reports cleared selections.
+A failed refresh removes stale rows. Use **Retry loading profiles** to recover.
+Every registry object must have unique JSON property names, including nested
+objects. An ambiguous or malformed registry blocks the listing. The importer
+rejects ambiguous JSON before copying files and preserves existing Boolean
+enablement decisions. Correct the registry and refresh. Clients can use the
+`X-Configuration-Error` category on wordlist errors alongside the JSON
+`error` string.
+
 `data/wordlists/` persists across container restarts and image rebuilds through
 the existing `./data/wordlists:/app/wordlists` Docker Compose bind mount. No
 SecLists content is added to the image.
@@ -661,6 +671,24 @@ Relevant endpoints are `/api/nuclei/status`, `/api/nuclei/profiles`,
 `/api/nuclei/scan`, `/api/nuclei/results/<job_id>`,
 `/api/nuclei/cancel/<job_id>`, and the authenticated custom-template upload,
 validation, approval, enable/disable, delete and update endpoints.
+
+### Administrative configuration and offline checks
+
+The catalog reports effective `approval_status`. Authorization rechecks custom
+files and approval records at selection, including after changes by another
+process. Approval alone does not enable a disabled template. Administrative
+actions and validation require a JSON object containing only a string `id`.
+The action is specified by the route. Do not send approval flags in the body.
+
+Public responses omit internal paths, arbitrary metadata, raw evidence and
+validator diagnostics. Keep public names, descriptions and identifiers free
+of secrets. See the [configuration audit](docs/PHASE_2B_FINAL_AUDIT.md) for
+response changes, compatibility limits and outstanding work.
+
+From the repository root run `pytest -q` with the local test dependencies,
+Node.js, OpenSSL and loopback sockets available. The literal-IP diagnostic
+uses local mocks. No external diagnostic target, Docker rebuild or runtime
+test launcher is needed.
 
 Manual Docker verification (not run automatically by this implementation):
 

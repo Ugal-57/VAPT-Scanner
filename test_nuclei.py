@@ -1001,3 +1001,170 @@ def test_approval_freshness_reuses_official_inventory(approval_catalog):
         record.write_text(json.dumps(dict(decision, enabled=False)))
         assert not app.select_nuclei_templates(["basic", "custom"])["selected"]
         assert [call.args[1] for call in read.call_args_list] == ["custom"]
+
+
+def _assert_public_response(response):
+    wire = response.get_data(as_text=True) + str(response.headers)
+    for private in ("PRIVATE_SENTINEL", "fixture-token", "/private/", "SCANNER_API_TOKEN",
+                    "PermissionError", "RuntimeError", "Traceback", "ENV_SENTINEL"):
+        assert private not in wire
+
+
+def test_configuration_public_catalog_preview_and_upload(approval_catalog, monkeypatch):
+    client, path, record, decision = approval_catalog
+    monkeypatch.setenv("PRIVATE_TEST_VALUE", "ENV_SENTINEL")
+    payload = b"""id: sample
+info:
+  name: Sample
+  description: /private/PRIVATE_SENTINEL
+  author: fixture-token
+  metadata: {internal: [ENV_SENTINEL]}
+http: []
+"""
+    uploaded = client.post("/api/nuclei/templates/upload",
+                           data={"template": (io.BytesIO(payload), path.name)})
+    assert uploaded.status_code == 201
+    record.write_text(json.dumps(dict(decision, sha256=app._nuclei_hash(path))))
+    listing = client.get("/api/nuclei/templates")
+    preview = client.post("/api/nuclei/templates/preview",
+                          json={"profile": "custom", "technologies": ["PRIVATE_SENTINEL"]})
+    assert listing.json["templates"][0]["approval_status"] == "approved"
+    assert preview.json["selected"][0]["id"] == "sample"
+    for response in (uploaded, listing, preview):
+        assert str(path.parent) not in response.text
+        _assert_public_response(response)
+
+
+def test_configuration_public_status_and_validation(approval_catalog, monkeypatch):
+    client, _, _, _ = approval_catalog
+    monkeypatch.setattr(app.shutil, "which", lambda _: "/private/tool")
+    output = "Traceback /private/tool SCANNER_API_TOKEN=fixture-token"
+    with patch.object(app.subprocess, "check_output", return_value=output), patch.object(
+            app, "nuclei_template_provenance", return_value={"ref": "/private/ref", "commit": "ENV_SENTINEL"}):
+        response = client.get("/api/nuclei/status")
+        assert response.status_code == 200
+        _assert_public_response(response)
+    with patch.object(app.subprocess, "run") as run:
+        run.return_value.returncode = 1
+        run.return_value.stdout = output
+        response = client.post("/api/nuclei/templates/validate", json={"id": "sample"})
+        assert response.json["valid"] is False
+        _assert_public_response(response)
+        run.side_effect = PermissionError(output)
+        response = client.post("/api/nuclei/templates/validate", json={"id": "sample"})
+        assert response.status_code == 503
+        _assert_public_response(response)
+
+
+def test_configuration_catalog_exception_redaction(approval_catalog, caplog):
+    client, _, _, _ = approval_catalog
+    with patch.object(app, "nuclei_template_inventory", side_effect=RuntimeError("PRIVATE_SENTINEL")):
+        response = client.get("/api/nuclei/templates")
+    assert response.status_code == 500 and set(response.json) == {"error"}
+    _assert_public_response(response)
+    assert "PRIVATE_SENTINEL" not in caplog.text
+
+
+@pytest.mark.parametrize("body", [
+    b"", b"{", b"null", b"[]", b'["PRIVATE_SENTINEL"]', b'"sample"', b"42", b"false", b"{}",
+    b'{"id":123}', b'{"id":false}', b'{"id":" "}', b'{"id":[]}', b'{"id":null}',
+    b'{"id":"sample","approved":"false"}', b'{"id":"sample","enabled":1}',
+    b'{"id":"sample","approved":false}', b'{"id":"sample","action":"reject"}',
+    b'{"id":"sample","id":"sample"}', br'{"id":"other","\u0069d":"sample"}',
+    b'{"id":"sample","extra":{"x":true,"x":false}}', b'{"id":"../private/PRIVATE_SENTINEL"}',
+])
+def test_administrative_request_rejected(approval_catalog, body):
+    client, path, record, decision = approval_catalog
+    record.write_text(json.dumps(dict(decision, approved=False)))
+    before = path.read_bytes(), record.read_bytes()
+    with patch.object(app, "nuclei_template_inventory", wraps=app.nuclei_template_inventory) as inventory:
+        response = client.post("/api/nuclei/templates/approve", data=body, content_type="application/json")
+    assert response.status_code == 400
+    assert set(response.json) == {"error"} and response.json["error"]
+    _assert_public_response(response)
+    assert (path.read_bytes(), record.read_bytes()) == before
+    inventory.assert_not_called()
+
+
+@pytest.mark.parametrize("action,media,body,expected", [
+    ("approve", None, None, 400), ("approve", "text/plain", b'{"id":"sample"}', 415),
+    ("unknown", "application/json", b'{"id":"sample"}', 400),
+    ("approve", "application/json", b'{"id":"missing"}', 404),
+    ("validate", "application/json", b'["PRIVATE_SENTINEL"]', 400),
+    ("preview", "application/json", b'{"profile":1}', 400),
+    ("preview", "application/json", b'{"profile":"custom","profile":"full"}', 400),
+    ("update", "application/json", b'{"enabled":false}', 400),
+])
+def test_administrative_request_contract(approval_catalog, action, media, body, expected):
+    client, path, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    before = path.read_bytes(), record.read_bytes()
+    url = "/api/nuclei/templates/" + action
+    with patch.object(app.subprocess, "run") as execute:
+        response = client.post(url, data=body, content_type=media)
+        execute.assert_not_called()
+    assert response.status_code == expected and set(response.json) == {"error"}
+    _assert_public_response(response)
+    denied = app.app.test_client().post(url, data=body, content_type=media)
+    assert denied.status_code == 401 and denied.json == {"error": "Unauthorized"}
+    _assert_public_response(denied)
+    assert (path.read_bytes(), record.read_bytes()) == before
+
+
+def test_administrative_request_write_failure(approval_catalog):
+    client, path, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    before = path.read_bytes(), record.read_bytes()
+    with patch.object(app.os, "replace", side_effect=OSError("/private/PRIVATE_SENTINEL")):
+        response = client.post("/api/nuclei/templates/reject", json={"id": "sample"})
+    assert response.status_code == 500 and set(response.json) == {"error"}
+    _assert_public_response(response)
+    assert (path.read_bytes(), record.read_bytes()) == before
+    assert list(record.parent.iterdir()) == [record]
+
+
+def test_administrative_rejected_upload_preserves_existing_files(approval_catalog):
+    client, path, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    before = path.read_bytes(), record.read_bytes()
+    rejected = b"id: sample\ninfo: {name: PRIVATE_SENTINEL, tags: fuzz}\nhttp: []\n"
+    response = client.post("/api/nuclei/templates/upload",
+                           data={"template": (io.BytesIO(rejected), path.name)})
+    assert response.status_code == 400
+    _assert_public_response(response)
+    assert list(path.parent.iterdir()) == [path]
+    assert (path.read_bytes(), record.read_bytes()) == before
+
+
+def test_configuration_update_failure_does_not_echo_diagnostics(approval_catalog, caplog):
+    client, _, _, _ = approval_catalog
+    with patch.object(app.subprocess, "run", side_effect=OSError("/private/PRIVATE_SENTINEL")) as command:
+        response = client.post("/api/nuclei/templates/update")
+        command.assert_called_once()
+    assert response.status_code == 502 and set(response.json) == {"error"}
+    _assert_public_response(response)
+    assert "PRIVATE_SENTINEL" not in caplog.text
+
+
+def test_configuration_upload_frontend_safe_message():
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("Node required for dashboard component test")
+    js = Path(__file__).parent.joinpath("static/js/app.js").read_text()
+    component = js[js.index("function uploadNucleiTemplate"):js.index("let catalogRequest")]
+    subprocess.run(["node", "-e", component + """
+      const assert = require('node:assert/strict');
+      const document = {getElementById:()=>({files:['fixture']})};
+      class FormData { append(){} }
+      const fetch = async()=>({ok:false,json:async()=>({error:'/private/PRIVATE_SENTINEL'})});
+      const messages = [];
+      const toast = (text,error)=>messages.push([text,error]);
+      uploadNucleiTemplate();
+      setImmediate(()=>{
+        assert.equal(messages.length,1);
+        assert.equal(messages[0][1],true);
+        assert.match(messages[0][0],/Upload failed/);
+        assert.doesNotMatch(messages[0][0],/private|PRIVATE_SENTINEL/);
+      });
+    """], check=True)

@@ -11,6 +11,11 @@ import stat
 import sys
 import tempfile
 
+if __name__ == "__main__" and not __package__:
+    from config_json import unique_fields
+else:
+    from scripts.config_json import unique_fields
+
 
 DEFAULT_SOURCE = Path("/usr/share/seclists/Discovery/Web-Content")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +40,7 @@ def inspect_wordlist(path):
     try:
         info = path.lstat()
     except OSError as exc:
-        raise ValueError(f"unavailable ({exc.__class__.__name__})") from exc
+        raise ValueError("resource unavailable") from exc
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise ValueError("must be a regular, non-symlink file")
     digest = hashlib.sha256()
@@ -51,16 +56,17 @@ def inspect_wordlist(path):
                 if line.strip():
                     entries += 1
     except (OSError, UnicodeDecodeError) as exc:
-        raise ValueError(f"not readable UTF-8 text ({exc.__class__.__name__})") from exc
+        raise ValueError("not readable UTF-8 text") from exc
     return {"sha256": digest.hexdigest(), "file_size": info.st_size, "entry_count": entries}
 
 
 def load_manifest(path):
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"cannot read registry ({exc.__class__.__name__})") from exc
-    if not isinstance(manifest, dict) or manifest.get("version") != 1 or not isinstance(manifest.get("profiles"), list):
+        manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError("cannot read registry; check access and JSON format") from exc
+    if (not isinstance(manifest, dict) or type(manifest.get("version")) is not int
+            or manifest["version"] != 1 or not isinstance(manifest.get("profiles"), list)):
         raise ValueError("registry has an unsupported format")
     return manifest
 
@@ -133,12 +139,12 @@ def run(source_dir, destination_dir, manifest_path, dry_run=False):
             print("FAILED  invalid registry profile", file=sys.stderr)
             return 1
         profile_id = profile["id"]
-        if profile_id not in managed_ids:
-            continue
-        if profile_id in policy or not isinstance(profile.get("enabled"), bool):
-            print(f"FAILED  {profile_id}: expected one record with a boolean enabled flag", file=sys.stderr)
+        # Legacy unrelated rows may omit enabled. Never coerce a supplied flag.
+        check_enabled = profile_id in managed_ids or "enabled" in profile
+        if profile_id in policy or (check_enabled and not isinstance(profile.get("enabled"), bool)):
+            print("FAILED  expected unique profiles with boolean enabled flags", file=sys.stderr)
             return 1
-        policy[profile_id] = profile["enabled"]
+        policy[profile_id] = profile.get("enabled")
     planned = []
     failures = []
 
@@ -173,9 +179,9 @@ def run(source_dir, destination_dir, manifest_path, dry_run=False):
             print(f"{action.upper():7} {profile_id}: {filename} ({metadata['file_size']} bytes, {metadata['entry_count']} entries)")
         return 0
 
-    destination_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     copied = []
     try:
+        destination_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         for profile_id, filename, display_name, category, source, destination, metadata, action in planned:
             if action == "copied":
                 copy_without_overwrite(source, destination)
@@ -189,13 +195,13 @@ def run(source_dir, destination_dir, manifest_path, dry_run=False):
             manifest["profiles"] = [profile for profile in manifest["profiles"] if profile.get("id") != profile_id]
             manifest["profiles"].append(replacement)
         atomic_write_json(manifest_path, manifest)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError):
         for path in copied:
             try:
                 path.unlink()
             except OSError:
                 pass
-        print(f"FAILED  import aborted: {exc}", file=sys.stderr)
+        print("FAILED  import aborted. Check resource integrity and write access.", file=sys.stderr)
         return 1
 
     for profile_id, filename, _display, _category, _source, _destination, metadata, action in planned:
