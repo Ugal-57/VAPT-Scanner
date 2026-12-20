@@ -98,7 +98,7 @@ def copy_without_overwrite(source, destination):
             pass
 
 
-def build_profile(profile_id, filename, display_name, category, source_dir, metadata):
+def build_profile(profile_id, filename, display_name, category, source_dir, metadata, *, enabled=True):
     return {
         "id": profile_id,
         "display_name": display_name,
@@ -113,15 +113,32 @@ def build_profile(profile_id, filename, display_name, category, source_dir, meta
         "entry_count": metadata["entry_count"],
         "storage": "optional",
         "installation": "installed",
-        "enabled": True,
+        "enabled": enabled,
     }
 
 
 def run(source_dir, destination_dir, manifest_path, dry_run=False):
     source_dir = source_dir.resolve()
     destination_dir = destination_dir.resolve()
-    manifest = load_manifest(manifest_path)
-    existing = {profile.get("id"): profile for profile in manifest["profiles"] if isinstance(profile, dict)}
+    try:
+        manifest = load_manifest(manifest_path)
+    except ValueError as exc:
+        print(f"FAILED  {exc}", file=sys.stderr)
+        return 1
+    # Only new profiles default to enabled. Validate policy before copying anything.
+    managed_ids = {row[0] for row in PROFILES}
+    policy = {}
+    for profile in manifest["profiles"]:
+        if not isinstance(profile, dict) or not isinstance(profile.get("id"), str):
+            print("FAILED  invalid registry profile", file=sys.stderr)
+            return 1
+        profile_id = profile["id"]
+        if profile_id not in managed_ids:
+            continue
+        if profile_id in policy or not isinstance(profile.get("enabled"), bool):
+            print(f"FAILED  {profile_id}: expected one record with a boolean enabled flag", file=sys.stderr)
+            return 1
+        policy[profile_id] = profile["enabled"]
     planned = []
     failures = []
 
@@ -167,7 +184,8 @@ def run(source_dir, destination_dir, manifest_path, dry_run=False):
             checked = inspect_wordlist(destination)
             if checked["sha256"] != metadata["sha256"]:
                 raise ValueError(f"{filename}: copied file checksum verification failed")
-            replacement = build_profile(profile_id, filename, display_name, category, source_dir, checked)
+            replacement = build_profile(profile_id, filename, display_name, category, source_dir, checked,
+                                        enabled=policy.get(profile_id, True))
             manifest["profiles"] = [profile for profile in manifest["profiles"] if profile.get("id") != profile_id]
             manifest["profiles"].append(replacement)
         atomic_write_json(manifest_path, manifest)

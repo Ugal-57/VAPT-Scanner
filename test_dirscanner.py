@@ -1,4 +1,5 @@
 import json
+import pytest
 import hashlib
 import importlib.util
 import os
@@ -915,6 +916,54 @@ def _load_seclists_importer():
     return module
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("installed", [False, True])
+def test_seclists_importer_preserves_policy_on_refresh(tmp_path, enabled, installed):
+    importer = _load_seclists_importer()
+    importer.PROFILES = (("sample", "sample.txt", "Sample", "test"),)
+    source = tmp_path / "source"
+    source.mkdir()
+    destination = tmp_path / "destination"
+    content = b"sample\n"
+    (source / "sample.txt").write_bytes(content)
+    if installed:
+        destination.mkdir()
+        (destination / "sample.txt").write_bytes(content)
+    manifest = tmp_path / "registry.json"
+    unrelated = _profile("other", "other.txt", content, enabled=False)
+    existing = _profile("sample", "sample.txt", content, enabled=enabled)
+    manifest.write_text(json.dumps({"version": 1, "profiles": [existing, unrelated]}))
+
+    assert importer.run(source, destination, manifest) == 0
+    first = manifest.read_bytes()
+    registry = json.loads(first)
+    assert registry["version"] == 1
+    other, refreshed = registry["profiles"]
+    assert other == unrelated
+    assert refreshed["enabled"] is enabled
+    assert refreshed["installation"] == "installed"
+    assert (destination / "sample.txt").read_bytes() == content
+    assert importer.run(source, destination, manifest) == 0
+    assert manifest.read_bytes() == first
+
+
+@pytest.mark.parametrize("policies", [[{}], [{"enabled": "false"}], [{"enabled": 0}],
+                                      [{"enabled": None}], [{"enabled": False}, {"enabled": True}]])
+def test_seclists_importer_rejects_ambiguous_policy_before_copy(tmp_path, policies):
+    importer = _load_seclists_importer()
+    importer.PROFILES = (("sample", "sample.txt", "Sample", "test"),)
+    (tmp_path / "sample.txt").write_bytes(b"sample\n")
+    destination = tmp_path / "destination"
+    manifest = tmp_path / "registry.json"
+    records = [dict(policy, id="sample") for policy in policies]
+    original = json.dumps({"version": 1, "profiles": records})
+    manifest.write_text(original)
+    for dry_run in (True, False):
+        assert importer.run(tmp_path, destination, manifest, dry_run=dry_run) == 1
+        assert manifest.read_text() == original
+        assert not destination.exists()
+
+
 def test_seclists_importer_dry_run_and_failure_preserve_existing_registry(tmp_path):
     importer = _load_seclists_importer()
     importer.PROFILES = (("sample", "sample.txt", "Sample", "test"),)
@@ -929,6 +978,7 @@ def test_seclists_importer_dry_run_and_failure_preserve_existing_registry(tmp_pa
     assert not destination.exists()
     assert importer.run(source, destination, manifest) == 0
     installed_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+    assert next(p for p in installed_manifest["profiles"] if p["id"] == "sample")["enabled"] is True
     assert any(profile.get("id") == "custom" for profile in installed_manifest["profiles"])
     assert (destination / "sample.txt").read_text(encoding="utf-8") == "admin\napi\n"
 
