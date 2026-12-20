@@ -893,19 +893,49 @@ function switchDirSubTab(tab) {
 // ─── Start Common Dir Scan ────────────────────────────────
 let commonWordlistProfiles = [];
 
+function wordlistStatus(profile) {
+  const { enabled, installation, installed, availability } = profile;
+  const legacy = !('availability' in profile);
+  const declared = ['built-in', 'installed', 'unavailable'].includes(installation);
+  const labels = [typeof enabled === 'boolean' ? (enabled ? 'Enabled' : 'Disabled') : 'Enablement unknown',
+    declared ? `Declared installation: ${installation}` : 'Installation unspecified'];
+  const consistent = typeof profile.id === 'string' && profile.id.trim() !== '' &&
+    typeof enabled === 'boolean' && typeof installed === 'boolean' &&
+    (declared || (legacy && !('installation' in profile))) &&
+    (installation !== 'unavailable' || !installed) &&
+    (legacy ||
+      ['available', 'invalid', 'unavailable'].includes(availability) &&
+      installed === (availability === 'available') &&
+      (installation !== 'unavailable' || availability === 'unavailable'));
+  if (!consistent) {
+    labels.push('Invalid or conflicting status — reload or ask an administrator to check the registry.');
+    if (availability === 'unavailable') labels.push('Unavailable');
+  } else if (legacy && installed) {
+    labels.push('Legacy installation reported · File not verified');
+  } else if (availability === 'invalid') {
+    labels.push('Invalid — ask an administrator to verify the file and registry entry.');
+  } else if (!installed) {
+    labels.push(installation === 'unavailable' ? 'Unavailable · File not checked' :
+      'Unavailable — ask an administrator to check installation and access.');
+  } else {
+    labels.push('File available and validated');
+  }
+  const selectable = consistent && enabled && installed;
+  return { selectable, ready: selectable && !legacy, text: labels.join(' · ') };
+}
+
 function renderCommonWordlistProfiles(profiles) {
   const container = document.getElementById('common-wordlist-profiles');
   const summary = document.getElementById('common-wordlist-summary');
   if (!container || !summary) return;
   commonWordlistProfiles = [];
   container.replaceChildren();
-  profiles.forEach(profile => {
-    const availability = profile.availability || (profile.installed ? 'available' : 'unavailable');
-    const selectable = profile.enabled && availability === 'available';
+  let readyCount = 0;
+  profiles.forEach(row => {
+    const profile = row && typeof row === 'object' ? row : {};
+    const { selectable, ready, text: status } = wordlistStatus(profile);
+    if (ready) readyCount++;
     if (selectable) commonWordlistProfiles.push(profile);
-    let status = profile.enabled ? 'Enabled' : 'Disabled by configuration';
-    if (availability === 'unavailable') status += ' · Unavailable — ask an administrator to check installation and access.';
-    if (availability === 'invalid') status += ' · Invalid — ask an administrator to verify the file and registry entry.';
     const label = document.createElement('label');
     label.className = 'chip';
     label.style.cssText = 'color:var(--cyan);border-color:rgba(0,212,255,0.3)';
@@ -913,12 +943,16 @@ function renderCommonWordlistProfiles(profiles) {
     checkbox.type = 'checkbox'; checkbox.value = profile.id;
     checkbox.disabled = !selectable;
     checkbox.checked = selectable && profile.id === 'common';
-    checkbox.title = `${profile.category}: ${profile.description}`;
-    label.append(checkbox, document.createTextNode(` ${profile.display_name} — ${profile.category}: ${profile.description} (${profile.entry_count}) · ${status}`));
+    checkbox.title = profile.description || status;
+    const name = profile.display_name || profile.id || 'Unknown profile';
+    const detail = profile.description ? ` — ${profile.category}: ${profile.description} (${profile.entry_count})` : '';
+    label.append(checkbox, document.createTextNode(` ${name}${detail} · ${status}`));
     container.append(label);
   });
-  summary.textContent = `${profiles.length} configured · ${commonWordlistProfiles.length} ready. ` +
-    (commonWordlistProfiles.length ? 'Select one or more available profiles.' : 'Ask an administrator to check the wordlist configuration.');
+  const unverified = commonWordlistProfiles.length - readyCount;
+  summary.textContent = `${profiles.length} configured · ${readyCount} ready. ` +
+    (unverified ? `${unverified} selectable legacy profiles lack file verification.` :
+      readyCount ? 'Select one or more ready profiles.' : 'Ask an administrator to check the wordlist configuration.');
 }
 
 function loadCommonWordlistProfiles() {

@@ -738,6 +738,27 @@ def test_dashboard_wordlist_availability(tmp_path, monkeypatch):
     ]
 
 
+def test_dashboard_declared_installation_and_validation_are_independent(tmp_path, monkeypatch):
+    content = b"sample\n"
+    profiles = [
+        _profile("common", "common.txt", content, enabled=False),
+        _profile("missing", "missing.txt", content, storage="optional", installation="installed"),
+        _profile("blocked", "blocked.txt", content, storage="optional", installation="unavailable"),
+    ]
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, profiles)
+    monkeypatch.setattr(app, "OPTIONAL_WORDLIST_ROOT", str(root))
+    (root / "common.txt").write_bytes(content)
+    (root / "blocked.txt").write_bytes(content)
+    records, error = app._load_wordlist_manifest()
+    assert not error
+    rows = [app.public_wordlist_profile(record) for record in records.values()]
+    assert [(p["installation"], p["enabled"], p["installed"], p["availability"]) for p in rows] == [
+        ("built-in", False, True, "available"),
+        ("installed", True, False, "unavailable"),
+        ("unavailable", True, False, "unavailable"),
+    ]
+
+
 def test_dashboard_refresh_rechecks_changed_resources(tmp_path, monkeypatch):
     profile = _profile("common", "common.txt", b"sample\n")
     root = _configure_wordlist_registry(monkeypatch, tmp_path, [profile])
@@ -793,6 +814,29 @@ def test_dashboard_renderer_with_local_dom_stub():
         const legacy = {id:'common', enabled:true, installed:true};
         renderCommonWordlistProfiles([legacy]);
         assert.equal(rows[0].box.checked, true);
+        assert.match(summary.textContent, /0 ready.*unverified|0 ready.*lack file verification/);
+        const valid = {...legacy, installation:'built-in', availability:'available'};
+        const mixed = [valid, {...valid,id:'off',enabled:false},
+          {...valid,id:'missing',installation:'installed',installed:false,availability:'unavailable'},
+          {...valid,id:'bad',installed:false,availability:'invalid'}];
+        renderCommonWordlistProfiles(mixed);
+        renderCommonWordlistProfiles(mixed);
+        assert.equal(rows.length, 4);
+        assert.match(summary.textContent, /4 configured · 1 ready/);
+        assert.equal(rows[0].box.checked,true);
+        assert.match(rows[0].text,/Enabled.*built-in.*File available and validated/);
+        assert.match(rows[1].text,/Disabled.*File available and validated/);
+        assert.match(rows[2].text,/installed.*Unavailable/);
+        assert.match(rows[3].text,/Invalid/);
+        assert(rows.slice(1).every(row=>row.box.disabled));
+        for (const change of [{enabled:'false'}, {enabled:undefined}, {installed:1},
+          {installed:undefined}, {installed:false}, {installation:'unavailable'},
+          {installation:null}, {availability:null}, {availability:''}, {availability:'unknown'}]) {
+          renderCommonWordlistProfiles([{...valid,...change}]);
+          assert(rows[0].box.disabled && !rows[0].box.checked);
+          assert.match(summary.textContent,/0 ready/);
+          assert.doesNotMatch(rows[0].text,/File available/);
+        }
         renderCommonWordlistProfiles([{...legacy, enabled:false},
           {...legacy,id:'a',availability:'invalid'}, {...legacy,id:'b',availability:'unavailable'}]);
         assert.equal(rows.length, 3);

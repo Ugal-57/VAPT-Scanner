@@ -410,6 +410,29 @@ each selected ID, rejects traversal and raw paths, rejects symlinks, checks the
 registered SHA-256 and entry count, and creates a private, deduplicated,
 job-specific merged file before launching FFUF.
 
+#### Wordlist dashboard status
+
+Each record returned by `GET /api/wordlists/profiles` counts as configured.
+The version-one registry and API use these distinct fields:
+
+| Field | Meaning |
+|---|---|
+| `enabled` | Boolean administrative permission. Disabling a profile leaves its file intact. |
+| `installation` | Registry declaration: `built-in`, `installed` or `unavailable`. The last skips file inspection. |
+| `availability` | `available` means file checks passed, `unavailable` means declared unavailable or inaccessible during inspection, and `invalid` means validation failed. |
+| `installed` | Current API Boolean equivalent of `availability == "available"`, independent of permission. |
+
+**Ready** counts enabled profiles with consistent status fields and validated
+availability. A declared installation can have a missing or invalid file.
+A disabled profile can have a valid file. Neither counts as ready.
+Readiness describes one profile at listing time. Independent selection and
+merge checks still apply. Version-one records without storage metadata retain
+their built-in defaults.
+
+Older API responses without `availability` use Boolean `enabled` and `installed`
+for selection. These profiles are shown as unverified and excluded from the
+ready count. Conflicting or malformed status fields disable selection.
+
 `data/wordlists/` persists across container restarts and image rebuilds through
 the existing `./data/wordlists:/app/wordlists` Docker Compose bind mount. No
 SecLists content is added to the image.
