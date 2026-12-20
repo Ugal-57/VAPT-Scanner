@@ -715,7 +715,99 @@ def test_merge_does_not_overwrite_an_existing_merged_wordlist(monkeypatch, tmp_p
     assert existing.read_text(encoding="utf-8") == "existing\n"
 
 
-def test_wordlist_profiles_endpoint_is_authenticated_and_hides_paths(monkeypatch):
+def test_dashboard_wordlist_availability(tmp_path, monkeypatch):
+    content = b"sample\n"
+    profiles = [_profile(name, name + ".txt", content, enabled=name != "disabled")
+                for name in ("common", "disabled", "missing", "changed")]
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, profiles)
+    for name in ("common", "disabled"):
+        (root / (name + ".txt")).write_bytes(content)
+    (root / "changed.txt").write_bytes(b"private-fixture-value\n")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    with app.app.test_client() as client:
+        response = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer fixture-token"})
+    assert response.status_code == 200
+    assert all(value not in response.text for value in (str(root), "private-fixture-value", "fixture-token", "missing.txt"))
+    rows = response.get_json()["profiles"]
+    assert [(p["id"], p["enabled"], p["installed"], p["availability"]) for p in rows] == [
+        ("common", True, True, "available"),
+        ("disabled", False, True, "available"),
+        ("missing", True, False, "unavailable"),
+        ("changed", True, False, "invalid"),
+    ]
+
+
+def test_dashboard_refresh_rechecks_changed_resources(tmp_path, monkeypatch):
+    profile = _profile("common", "common.txt", b"sample\n")
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [profile])
+    resource = root / "common.txt"
+    resource.write_bytes(b"sample\n")
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    with app.app.test_client() as client, patch.object(
+        app, "_validate_wordlist_content", wraps=app._validate_wordlist_content
+    ) as validate:
+        def status():
+            response = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer fixture-token"})
+            return response.get_json()["profiles"][0]["availability"]
+
+        assert status() == status() == "available"
+        assert validate.call_count == 1
+        assert not app.resolve_wordlist_profiles(["common"])[1]
+        assert validate.call_count == 2
+        replacement = root / "replacement.txt"
+        replacement.write_bytes(b"edited\n")
+        replacement.replace(resource)
+        assert status() == "invalid"
+        resource.unlink()
+        assert status() == "unavailable"
+        resource.write_bytes(b"sample\n")
+        assert status() == "available"
+
+
+def test_dashboard_registry_failure_is_redacted(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    monkeypatch.setattr(app, "WORDLIST_MANIFEST", str(tmp_path / "private-registry.json"))
+    with app.app.test_client() as client:
+        response = client.get("/api/wordlists/profiles", headers={"Authorization": "Bearer fixture-token"})
+    assert response.status_code == 500
+    assert response.get_json() == {"error": "Cannot load wordlist profiles. Ask an administrator to check the registry."}
+
+
+def test_dashboard_renderer_with_local_dom_stub():
+    import shutil
+    if not shutil.which("node"):
+        import pytest
+        pytest.skip("Node required for renderer test")
+    js = (Path(__file__).parent / "static/js/app.js").read_text(encoding="utf-8")
+    renderer = js[js.index("let commonWordlistProfiles"):js.index("function loadCommonWordlistProfiles")]
+    subprocess.run(["node", "-e", renderer + """
+        const assert = require('node:assert/strict');
+        const rows = [], summary = {};
+        const container = { replaceChildren(){rows.length=0}, append(row){rows.push(row)} };
+        const document = {
+          getElementById: id => id.endsWith('summary') ? summary : container,
+          createElement: () => ({style:{}, append(box,text){this.box=box; this.text=text}}),
+          createTextNode: text => text
+        };
+        const legacy = {id:'common', enabled:true, installed:true};
+        renderCommonWordlistProfiles([legacy]);
+        assert.equal(rows[0].box.checked, true);
+        renderCommonWordlistProfiles([{...legacy, enabled:false},
+          {...legacy,id:'a',availability:'invalid'}, {...legacy,id:'b',availability:'unavailable'}]);
+        assert.equal(rows.length, 3);
+        assert(rows.every(row => row.box.disabled && !row.box.checked));
+        assert.match(rows[0].text, /Disabled/);
+        assert.match(rows[1].text, /Invalid/);
+        assert.match(rows[2].text, /Unavailable/);
+        assert.match(summary.textContent, /3 configured · 0 ready/);
+        renderCommonWordlistProfiles([]);
+        assert.equal(rows.length, 0);
+    """], check=True)
+
+
+def test_wordlist_profiles_endpoint_is_authenticated_and_hides_paths(monkeypatch, tmp_path):
+    root = _configure_wordlist_registry(monkeypatch, tmp_path, [_profile("common", "common.txt", b"x\n")])
+    (root / "common.txt").write_bytes(b"x\n")
     monkeypatch.setenv("SCANNER_API_TOKEN", "dir-test-token")
     with app.app.test_client() as client:
         denied = client.get("/api/wordlists/profiles")

@@ -6,6 +6,7 @@ with real-time SSE streaming and job management.
 """
 
 import ipaddress
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -161,7 +162,7 @@ def _load_wordlist_manifest():
             return _wordlist_error("wordlist registry contains invalid profile metadata")
         storage = profile.get("storage", "builtin")
         installation = profile.get("installation", "built-in" if storage == "builtin" else "installed")
-        if storage not in {"builtin", "optional"} or installation not in {"built-in", "installed", "unavailable"}:
+        if storage not in ("builtin", "optional") or installation not in ("built-in", "installed", "unavailable"):
             return _wordlist_error("wordlist registry contains invalid installation metadata")
         if storage == "builtin" and installation != "built-in":
             return _wordlist_error("wordlist registry contains invalid installation metadata")
@@ -275,8 +276,35 @@ def resolve_wordlist_profiles(profile_ids=None):
     return resolved, ""
 
 
+@lru_cache(maxsize=128)
+def _dashboard_content_valid(path, sha256, entry_count, file_identity):
+    """Cache only a verdict. File identity invalidates it on edits or replacement."""
+    item = {"path": path, "profile": {"sha256": sha256, "entry_count": entry_count}}
+    _, error = _validate_wordlist_content(item)
+    return not error
+
+
+def _wordlist_dashboard_status(profile):
+    """Check one configured resource independently of scan-time validation."""
+    if profile["installation"] == "unavailable":
+        return "unavailable"
+    item, error = _inspect_registered_wordlist(profile)
+    if error in ("wordlist file is missing", "wordlist file is unavailable"):
+        return "unavailable"
+    if error or not profile["entry_count"]:
+        return "invalid"
+    try:
+        info = os.stat(item["path"])
+    except OSError:
+        return "unavailable"
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    valid = _dashboard_content_valid(item["path"], profile["sha256"], profile["entry_count"], identity)
+    return "available" if valid else "invalid"
+
+
 def public_wordlist_profile(profile):
     """Return profile metadata suitable for API responses; omit filesystem paths."""
+    availability = _wordlist_dashboard_status(profile)
     return {
         "id": profile["id"],
         "display_name": profile["display_name"],
@@ -287,7 +315,8 @@ def public_wordlist_profile(profile):
         "entry_count": profile["entry_count"],
         "enabled": profile["enabled"],
         "installation": profile["installation"],
-        "installed": profile["installation"] in {"built-in", "installed"},
+        "installed": availability == "available",
+        "availability": availability,
     }
 
 
@@ -3747,7 +3776,7 @@ def list_wordlist_profiles():
     """List registry metadata without disclosing server filesystem paths."""
     profiles, error = _load_wordlist_manifest()
     if error:
-        return jsonify({"error": error}), 500
+        return jsonify({"error": "Cannot load wordlist profiles. Ask an administrator to check the registry."}), 500
     return jsonify({"profiles": [public_wordlist_profile(profile) for profile in profiles.values()]})
 
 

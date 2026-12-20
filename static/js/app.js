@@ -891,28 +891,34 @@ function switchDirSubTab(tab) {
 }
 
 // ─── Start Common Dir Scan ────────────────────────────────
-let commonWordlistProfiles = [{ id: 'common', display_name: 'Common directories', entry_count: 4750 }];
+let commonWordlistProfiles = [];
 
 function renderCommonWordlistProfiles(profiles) {
   const container = document.getElementById('common-wordlist-profiles');
   const summary = document.getElementById('common-wordlist-summary');
   if (!container || !summary) return;
-  commonWordlistProfiles = profiles.filter(profile => profile.installed && profile.enabled);
-  if (!commonWordlistProfiles.some(profile => profile.id === 'common')) {
-    commonWordlistProfiles.unshift({ id: 'common', display_name: 'Common directories', entry_count: 4750 });
-  }
+  commonWordlistProfiles = [];
   container.replaceChildren();
-  commonWordlistProfiles.forEach(profile => {
+  profiles.forEach(profile => {
+    const availability = profile.availability || (profile.installed ? 'available' : 'unavailable');
+    const selectable = profile.enabled && availability === 'available';
+    if (selectable) commonWordlistProfiles.push(profile);
+    let status = profile.enabled ? 'Enabled' : 'Disabled by configuration';
+    if (availability === 'unavailable') status += ' · Unavailable — ask an administrator to check installation and access.';
+    if (availability === 'invalid') status += ' · Invalid — ask an administrator to verify the file and registry entry.';
     const label = document.createElement('label');
     label.className = 'chip';
     label.style.cssText = 'color:var(--cyan);border-color:rgba(0,212,255,0.3)';
     const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox'; checkbox.value = profile.id; checkbox.checked = profile.id === 'common';
+    checkbox.type = 'checkbox'; checkbox.value = profile.id;
+    checkbox.disabled = !selectable;
+    checkbox.checked = selectable && profile.id === 'common';
     checkbox.title = `${profile.category}: ${profile.description}`;
-    label.append(checkbox, document.createTextNode(` ${profile.display_name} — ${profile.category}: ${profile.description} (${profile.entry_count})`));
+    label.append(checkbox, document.createTextNode(` ${profile.display_name} — ${profile.category}: ${profile.description} (${profile.entry_count}) · ${status}`));
     container.append(label);
   });
-  summary.textContent = 'Select one or more installed profiles. The built-in common profile remains selected by default.';
+  summary.textContent = `${profiles.length} configured · ${commonWordlistProfiles.length} ready. ` +
+    (commonWordlistProfiles.length ? 'Select one or more available profiles.' : 'Ask an administrator to check the wordlist configuration.');
 }
 
 function loadCommonWordlistProfiles() {
@@ -920,8 +926,9 @@ function loadCommonWordlistProfiles() {
     .then(response => response.ok ? response.json() : Promise.reject(new Error('profile list unavailable')))
     .then(payload => renderCommonWordlistProfiles(payload.profiles || []))
     .catch(() => {
+      renderCommonWordlistProfiles([]);
       const summary = document.getElementById('common-wordlist-summary');
-      if (summary) summary.textContent = 'Using the built-in common profile.';
+      if (summary) summary.textContent = 'Could not verify wordlists. Check your sign-in and reload. If this continues, ask an administrator to check the registry.';
     });
 }
 
