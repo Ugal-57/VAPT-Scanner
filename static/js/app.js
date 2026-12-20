@@ -1528,14 +1528,94 @@ function uploadNucleiTemplate() {
   const fd = new FormData(); fd.append('template', input.files[0]);
   fetch('/api/nuclei/templates/upload', {method:'POST', body:fd}).then(r=>r.json().then(x=>({ok:r.ok,x}))).then(({ok,x})=>{ if(!ok) throw new Error(x.error); toast('Template uploaded; approval is required.'); loadNucleiTemplates(); }).catch(e=>toast(e.message,true));
 }
-function loadNucleiTemplates() {
-  fetch('/api/nuclei/status').then(r=>r.json()).then(status => {
-    const el = document.getElementById('nuclei-template-status');
-    if (el) el.textContent = `Official templates: ${status.official_template_ref || 'unknown'}${status.official_template_commit ? ` (${status.official_template_commit.slice(0, 12)})` : ''} · provenance ${status.official_template_provenance_verified ? 'verified' : 'unverified'} · approved custom: ${status.custom_approved_count || 0}`;
-  }).catch(() => {});
-  fetch('/api/nuclei/templates').then(r=>r.json()).then(x=>{ const el=document.getElementById('nuclei-template-list'); if(!el) return; el.innerHTML=(x.templates||[]).filter(t=>t.source==='custom').map(t=>`<div class="nuclei-template-row"><code>${t.id}</code> · ${t.name} · ${t.approved && t.enabled ? 'APPROVED / ENABLED' : 'REVIEW REQUIRED'} <button class="btn-secondary" onclick="nucleiTemplateAction('approve','${t.id}')">Approve</button><button class="btn-secondary" onclick="nucleiTemplateAction('delete','${t.id}')">Delete</button></div>`).join('') || '<span class="module-subtitle">No custom templates uploaded.</span>'; }).catch(()=>{});
+let catalogRequest = 0;
+
+const approvalLabels = {
+  approved: 'Approved', not_approved: 'Not approved', disabled: 'Disabled',
+  unavailable: 'Approval unavailable', invalid: 'Invalid configuration'
+};
+
+function customApprovalState(item) {
+  const status = item.approval_status;
+  if (!status) return 'unavailable';
+  if (status === 'invalid' || item.unsafe_reason) return 'invalid';
+  if (status === 'unavailable') return 'unavailable';
+  if (status === 'not_approved' && item.approved === false) return 'not_approved';
+  if (status === 'disabled' && item.enabled === false) return 'disabled';
+  // Only the backend can grant approval. Reject inconsistent wire data.
+  if (status === 'approved' && item.approved === true && item.enabled === true &&
+      item.unsafe_reason === null && item.approval_issue == null &&
+      typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) &&
+      item.approval_hash === item.sha256) return 'approved';
+  return 'invalid';
 }
-function nucleiTemplateAction(action,id) { fetch(`/api/nuclei/templates/${action}`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})}).then(r=>r.json()).then(x=>{if(x.error) toast(x.error,true); else loadNucleiTemplates();}); }
+
+async function loadNucleiTemplates() {
+  const request = ++catalogRequest;
+  const status = document.getElementById('nuclei-template-status');
+  const list = document.getElementById('nuclei-template-list');
+  list.replaceChildren();
+  list.setAttribute('aria-busy', 'true');
+  status.textContent = 'Checking template approvals…';
+  try {
+    // The count and rows must come from the same approval snapshot.
+    const response = await fetch('/api/nuclei/templates', {cache:'no-store'});
+    if (!response.ok) throw new Error();
+    const catalog = await response.json();
+    if (request !== catalogRequest) return;
+    if (!Array.isArray(catalog.templates) || 'error' in catalog) throw new Error();
+    const rows = catalog.templates.filter(item => item.source === 'custom');
+    const ids = new Set();
+    let approved = 0;
+    for (const item of rows) {
+      if (typeof item.id !== 'string' || !item.id.trim() || ids.has(item.id)) throw new Error();
+      ids.add(item.id);
+      const approval = customApprovalState(item);
+      if (approval === 'approved') approved++;
+      const row = document.createElement('div');
+      row.className = 'nuclei-template-row';
+      const id = document.createElement('code');
+      id.textContent = item.id;
+      row.append(id, ' · ', String(item.name || item.id), ' · ', approvalLabels[approval]);
+      for (const action of ['approve', 'delete']) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-secondary';
+        button.textContent = action === 'approve' ? 'Approve' : 'Delete';
+        button.setAttribute('aria-label', button.textContent + ' ' + item.id);
+        button.disabled = action === 'approve' && !(approval === 'not_approved' ||
+          (approval === 'unavailable' && item.approval_status === 'unavailable' &&
+           item.approval_issue === 'missing' && item.approved === false && item.enabled === false));
+        button.addEventListener('click', () => nucleiTemplateAction(action, item.id));
+        row.append(button);
+      }
+      list.append(row);
+    }
+    if (!rows.length) list.textContent = 'No custom templates uploaded.';
+    const commit = catalog.official_template_commit;
+    const ref = catalog.official_template_ref || 'unknown';
+    const verified = catalog.official_template_provenance_verified === true;
+    status.textContent = `Official templates: ${ref}${commit ? ' (' + commit.slice(0, 12) + ')' : ''} · provenance ${verified ? 'verified' : 'unverified'} · approved custom: ${approved}`;
+  } catch {
+    if (request !== catalogRequest) return;
+    list.replaceChildren();
+    status.textContent = 'Approval unavailable. Check your sign-in and refresh the catalog.';
+  } finally {
+    if (request === catalogRequest) list.setAttribute('aria-busy', 'false');
+  }
+}
+
+async function nucleiTemplateAction(action, id) {
+  try {
+    const response = await fetch(`/api/nuclei/templates/${action}`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id})
+    });
+    if (!response.ok || (await response.json()).ok !== true) throw new Error();
+  } catch {
+    toast('Template update failed. Check your access and the configuration.', true);
+  }
+  loadNucleiTemplates();
+}
 
 // ─── Patch: sync common alive file display when subdomain scan completes ──
 const _origLoadSubResults = loadSubdomainResults;

@@ -1,4 +1,5 @@
 import json
+import pytest
 import io
 import os
 import sys
@@ -751,3 +752,162 @@ def test_nuclei_frontend_uses_shared_authenticated_stream_and_recovers():
     # always use the job id already returned by /api/nuclei/scan.
     attach = source[source.index("function attachNucleiStream(jobId)"):source.index("function finishNuclei(status, result)")]
     assert "/api/nuclei/scan" not in attach
+
+
+@pytest.fixture
+def approval_catalog(tmp_path, monkeypatch):
+    for name in ("OFFICIAL_TEMPLATES", "CUSTOM_TEMPLATES", "METADATA"):
+        root = tmp_path / name
+        root.mkdir()
+        monkeypatch.setattr(app, f"NUCLEI_{name}_DIR", str(root))
+    monkeypatch.setattr(app, "_nuclei_inventory_cache", {"items": [], "loaded_at": 0})
+    monkeypatch.setattr(app.shutil, "which", lambda _: None)
+    monkeypatch.setenv("SCANNER_API_TOKEN", "fixture-token")
+    path = write_template(tmp_path / "CUSTOM_TEMPLATES", "sample.yaml",
+                          "id: sample\ninfo: {name: Sample, tags: http}\nhttp: []\n")
+    record = tmp_path / "METADATA" / "sample.json"
+    decision = dict(id="sample", sha256=app._nuclei_hash(path), approved=True, enabled=True)
+    with app.app.test_client() as client:
+        client.environ_base["HTTP_AUTHORIZATION"] = "Bearer fixture-token"
+        yield client, path, record, decision
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("explicit", "approved"), ("legacy", "approved"), ("rejected", "not_approved"),
+    ("disabled", "disabled"), ("absent", "unavailable"), ("missing_flag", "invalid"),
+    ("string", "invalid"), ("numeric", "invalid"), ("other_id", "invalid"),
+    ("wrong_hash", "not_approved"), ("unsafe", "invalid"), ("duplicate", "invalid"),
+    ("array", "invalid"), ("malformed", "invalid"),
+])
+def test_approval_catalog_policy(approval_catalog, case, expected):
+    client, path, record, decision = approval_catalog
+    if case == "legacy":
+        del decision["id"]
+    elif case == "missing_flag":
+        del decision["approved"]
+    elif case == "unsafe":
+        path.write_text(path.read_text().replace("tags: http", "tags: fuzz"))
+        decision["sha256"] = app._nuclei_hash(path)
+    decision.update({
+        "rejected": {"approved": False}, "disabled": {"enabled": False},
+        "string": {"approved": "false"}, "numeric": {"enabled": 1},
+        "other_id": {"id": "other"}, "wrong_hash": {"sha256": "0" * 64},
+    }.get(case, {}))
+    if case != "absent":
+        raw = json.dumps(decision)
+        record.write_text({"array": "[]", "malformed": "/private/secret",
+                           "duplicate": '{"approved":false,' + raw[1:]}.get(case, raw))
+    response = client.get("/api/nuclei/templates")
+    assert response.status_code == 200 and response.cache_control.no_store
+    row, = response.json["templates"]
+    assert "path" not in row and "/private/secret" not in response.text
+    assert row["approval_status"] == expected
+    assert app._nuclei_policy(row, "custom")[0] is (expected == "approved")
+    assert client.get("/api/nuclei/status").json["custom_approved_count"] == int(expected == "approved")
+
+
+def test_approval_refresh_and_revocation(approval_catalog):
+    client, path, record, decision = approval_catalog
+    def status():
+        return client.get("/api/nuclei/templates").json["templates"][0]["approval_status"]
+    record.write_text(json.dumps(decision))
+    assert status() == "approved"
+    record.write_text(json.dumps(dict(decision, approved=False)))
+    assert status() == "not_approved"
+    record.write_text(json.dumps(decision))
+    assert status() == "approved"
+    path.write_text(path.read_text() + "# changed\n")
+    assert status() == "not_approved"
+    record.unlink()
+    assert status() == "unavailable"
+    assert client.post("/api/nuclei/templates/approve", json={"id": "sample"}).status_code == 200
+    assert status() == "disabled"
+    assert client.post("/api/nuclei/templates/reject", json={"id": "sample"}).status_code == 200
+    assert status() == "not_approved"
+
+
+def test_approval_access_and_invalid_record(approval_catalog):
+    client, _, record, decision = approval_catalog
+    record.write_text(json.dumps(dict(decision, approved="false")))
+    original = record.read_bytes()
+    assert client.post("/api/nuclei/templates/approve", json={"id": "sample"}).status_code == 400
+    with app.app.test_client() as anonymous:
+        for endpoint in ("templates", "status"):
+            assert anonymous.get("/api/nuclei/" + endpoint).status_code == 401
+        assert anonymous.post("/api/nuclei/templates/approve", json={"id": "sample"}).status_code == 401
+    assert record.read_bytes() == original
+
+
+def test_approval_duplicate_ids_denied(approval_catalog):
+    client, path, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    path.with_name("second.yaml").write_bytes(path.read_bytes())
+    rows = client.get("/api/nuclei/templates").json["templates"]
+    assert len(rows) == 2 and all(row["approval_status"] == "invalid" for row in rows)
+    assert client.post("/api/nuclei/templates/approve", json={"id": "sample"}).status_code == 400
+
+
+def test_approval_dashboard_refresh():
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("Node required for dashboard component test")
+    js = Path(__file__).parent.joinpath("static/js/app.js").read_text()
+    component = js[js.index("let catalogRequest"):js.index("async function nucleiTemplateAction")]
+    subprocess.run(["node", "-e", component + """
+      const assert = require('node:assert/strict');
+      function element() {
+        return {children:[], setAttribute(){},addEventListener(){},
+          replaceChildren(){this.children=[]},append(...args){this.children.push(...args)},
+          set innerHTML(value){throw Error('unsafe HTML')}};
+      }
+      const list=element(), status=element(), pending=[];
+      const document={createElement:element,getElementById:id=>id.endsWith('list')?list:status};
+      const fetch=()=>new Promise(resolve=>pending.push(resolve));
+      const hash='a'.repeat(64);
+      const row={id:'fixture',name:'<img src=x>',source:'custom',sha256:hash,approval_hash:hash,
+        approved:true,enabled:true,unsafe_reason:null,approval_status:'approved'};
+      function reply(index, change){
+        pending.splice(index,1)[0]({ok:true,json:async()=>({templates:[{...row,...change}]})});
+      }
+      (async()=>{
+        for(const change of [{approval_status:undefined},{approved:'true'},{enabled:false},
+          {approval_hash:null},{unsafe_reason:'blocked'},{approval_issue:'invalid'}]){
+          assert.notEqual(customApprovalState({...row,...change}),'approved');
+        }
+        for(let i=0;i<2;i++){
+          const done=loadNucleiTemplates();reply(0,{});await done;
+          assert.equal(list.children.length,1);
+          assert.match(status.textContent,/approved custom: 1/);
+        }
+        const slow=loadNucleiTemplates(), current=loadNucleiTemplates();
+        assert.equal(list.children.length,0);
+        reply(1,{approved:false,approval_status:'not_approved'});await current;
+        reply(0,{});await slow;
+        assert.match(status.textContent,/approved custom: 0/);
+        assert(list.children[0].children.includes('Not approved'));
+        const failed=loadNucleiTemplates();
+        pending.shift()({ok:false,json:async()=>({error:'/private/secret'})});await failed;
+        assert.equal(list.children.length,0);
+        assert.match(status.textContent,/Approval unavailable/);
+        assert.doesNotMatch(status.textContent,/secret/);
+      })().catch(error=>{console.error(error);process.exitCode=1});
+    """],check=True)
+
+
+def test_approval_unreadable_then_restored(approval_catalog):
+    client, _, record, decision = approval_catalog
+    record.write_text(json.dumps(decision))
+    original_open = open
+
+    def restricted(path, *args, **kwargs):
+        if Path(path) == record:
+            raise PermissionError("/private/secret")
+        return original_open(path, *args, **kwargs)
+
+    with patch.object(app, "open", restricted, create=True):
+        response = client.get("/api/nuclei/templates")
+        assert response.json["templates"][0]["approval_status"] == "unavailable"
+        assert "secret" not in response.text
+        assert client.post("/api/nuclei/templates/approve", json={"id": "sample"}).status_code == 400
+    assert client.get("/api/nuclei/templates").json["templates"][0]["approval_status"] == "approved"

@@ -745,7 +745,17 @@
       <div class="card terminal-card" id="nuclei-terminal-card" style="display:none"><div class="terminal-header"><div class="terminal-dots"><span class="dot dot-red"></span><span class="dot dot-yellow"></span><span class="dot dot-green"></span></div><span class="terminal-title">nuclei — assessment</span><button class="btn-icon-only" onclick="clearTerminal('nuclei-terminal')">⌫</button></div><div class="terminal-body" id="nuclei-terminal"></div></div>
       <div class="card results-card" id="nuclei-summary-card" style="display:none"><div class="results-header"><h2 class="results-title">Assessment Summary</h2></div><div id="nuclei-summary"></div></div>
       <div class="card results-card" id="nuclei-findings-card" style="display:none"><div class="results-header"><h2 class="results-title">Vulnerability Findings</h2></div><div id="nuclei-findings"></div></div>
-      <div class="card results-card"><div class="results-header"><h2 class="results-title">Custom Template Manager</h2></div><p class="module-subtitle">Uploaded templates are untrusted until reviewed, validated, approved and enabled. Approval is bound to the exact SHA-256 hash.</p><div id="nuclei-template-status" class="module-subtitle">Checking official template provenance…</div><div class="input-row"><input type="file" id="nuclei-template-file" accept=".yaml,.yml"><button class="btn-secondary" onclick="uploadNucleiTemplate()">Upload Template</button><button class="btn-secondary" onclick="loadNucleiTemplates()">Refresh Catalog</button></div><div id="nuclei-template-list" style="margin-top:1rem"></div></div>
+      <div class="card results-card">
+        <div class="results-header"><h2 class="results-title">Custom Template Manager</h2></div>
+        <p class="module-subtitle">Uploaded templates are untrusted until reviewed, validated, approved and enabled. Approval is bound to the exact SHA-256 hash.</p>
+        <div id="nuclei-template-status" role="status" aria-live="polite" class="module-subtitle">Checking official template provenance…</div>
+        <div class="input-row" style="flex-wrap:wrap">
+          <input type="file" id="nuclei-template-file" aria-label="Custom template file" style="max-width:100%" accept=".yaml,.yml">
+          <button class="btn-secondary" onclick="uploadNucleiTemplate()">Upload Template</button>
+          <button class="btn-secondary" aria-controls="nuclei-template-list" onclick="loadNucleiTemplates()">Refresh Catalog</button>
+        </div>
+        <div id="nuclei-template-list" style="margin-top:1rem;overflow-wrap:anywhere"></div>
+      </div>
     </section>
 
     <!-- ══════════════════════════════════ -->

@@ -700,3 +700,4 @@ body {
 .nuclei-stage { padding:.65rem .8rem; margin:.35rem 0; border-left:2px solid var(--green, #00ff9d); background:rgba(0,255,157,.04); font-family:var(--mono); font-size:.78rem; }
 .nuclei-template-row { padding:.55rem .7rem; margin:.3rem 0; border:1px solid rgba(0,255,157,.16); border-radius:6px; font-size:.78rem; }
 .nuclei-template-row .btn-secondary { margin-left:.45rem; padding:.25rem .55rem; font-size:.7rem; }
+.nuclei-template-row .btn-secondary:disabled { color: var(--text-dim); border-style: dashed; background: transparent; cursor: not-allowed; }

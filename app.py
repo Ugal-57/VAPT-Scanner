@@ -2280,6 +2280,43 @@ def _nuclei_safe_values(value):
     return True
 
 
+def _unique_approval_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate approval field")
+    return fields
+
+
+def _read_custom_approval(item):
+    """Only exact, typed decisions for this ID and content can grant approval."""
+    template_id = item["id"]
+    if not template_id.strip() or any(c in template_id for c in ("/", "\\", "\x00")):
+        item["unsafe_reason"] = "invalid custom template identifier"
+        return
+    try:
+        with open(os.path.join(NUCLEI_METADATA_DIR, template_id + ".json"), encoding="utf-8") as fh:
+            meta = json.load(fh, object_pairs_hook=_unique_approval_fields)
+    except FileNotFoundError:
+        # A new upload has no administrative decision yet.
+        item["approval_issue"] = "missing"
+        return
+    except OSError:
+        item["approval_issue"] = "unavailable"
+        return
+    except (ValueError, RecursionError):
+        item["approval_issue"] = "invalid"
+        return
+    # Historical records omit id and are keyed by filename.
+    if (not isinstance(meta, dict) or meta.get("id", template_id) != template_id
+            or not isinstance(meta.get("approved"), bool) or not isinstance(meta.get("enabled"), bool)
+            or not isinstance(meta.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", meta["sha256"])):
+        item["approval_issue"] = "invalid"
+    elif meta["sha256"] != item["sha256"]:
+        item["approval_issue"] = "changed"
+    else:
+        item.update(approved=meta["approved"], enabled=meta["enabled"], approval_hash=meta["sha256"])
+
+
 def _nuclei_item_from_yaml(path, source):
     if yaml is None:
         return None
@@ -2312,14 +2349,9 @@ def _nuclei_item_from_yaml(path, source):
         )
         item["relative_path"] = os.path.relpath(path, NUCLEI_OFFICIAL_TEMPLATES_DIR if source == "official" else NUCLEI_CUSTOM_TEMPLATES_DIR)
         if source == "custom":
-            meta_path = os.path.join(NUCLEI_METADATA_DIR, f"{item['id']}.json")
-            try:
-                with open(meta_path, encoding="utf-8") as fh:
-                    meta = json.load(fh)
-                if meta.get("sha256") == item["sha256"]:
-                    item.update({"approved": bool(meta.get("approved")), "enabled": bool(meta.get("enabled")), "approval_hash": meta.get("sha256")})
-            except (OSError, ValueError):
-                pass
+            _read_custom_approval(item)
+            if item["unsafe_reason"]:
+                return item
         dangerous = sorted(tags & NUCLEI_DANGEROUS_TAGS)
         if dangerous:
             item["unsafe_reason"] = "prohibited tags: " + ", ".join(dangerous)
@@ -2330,12 +2362,17 @@ def _nuclei_item_from_yaml(path, source):
         return None
 
 
-def nuclei_template_inventory(refresh=False):
+def nuclei_template_inventory(refresh=False, *, refresh_custom=False):
     with _nuclei_inventory_lock:
-        if not refresh and _nuclei_inventory_cache["items"]:
-            return list(_nuclei_inventory_cache["items"])
-        items = []
+        cached = _nuclei_inventory_cache["items"]
+        if cached and not refresh and not refresh_custom:
+            return list(cached)
+        reuse_official = cached and not refresh
+        items = [x for x in cached if x["source"] == "official"] if reuse_official else []
+        custom_ids = {}
         for root, source in ((NUCLEI_OFFICIAL_TEMPLATES_DIR, "official"), (NUCLEI_CUSTOM_TEMPLATES_DIR, "custom")):
+            if source == "official" and reuse_official:
+                continue
             if not os.path.isdir(root):
                 continue
             for directory, _, files in os.walk(root):
@@ -2343,6 +2380,10 @@ def nuclei_template_inventory(refresh=False):
                     if name.endswith((".yaml", ".yml")):
                         item = _nuclei_item_from_yaml(os.path.join(directory, name), source)
                         if item:
+                            if source == "custom":
+                                prior = custom_ids.setdefault(item["id"], item)
+                                if prior is not item:
+                                    prior["unsafe_reason"] = item["unsafe_reason"] = "ambiguous custom template ID"
                             items.append(item)
         _nuclei_inventory_cache.update({"items": items, "loaded_at": time.time()})
         return list(items)
@@ -2355,7 +2396,10 @@ def _nuclei_policy(item, category):
         return False, "operator templates are isolated from official categories"
     if item.get("unsafe_reason"):
         return False, item["unsafe_reason"]
-    if item["source"] == "custom" and (not item.get("approved") or not item.get("enabled") or item.get("approval_hash") != item.get("sha256")):
+    if item["source"] == "custom" and (
+            item.get("approval_issue") is not None or item.get("approved") is not True or item.get("enabled") is not True
+            or not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+            or item.get("approval_hash") != item["sha256"]):
         return False, "custom template is not approved and enabled for this exact hash"
     if category == "cve" and not item.get("cve_classified"):
         return False, "template is not classified as CVE"
@@ -3430,6 +3474,20 @@ def _nmap_number_env_value(value, default, minimum, maximum):
         return default
 
 
+def _custom_approval_status(item):
+    if _nuclei_policy(item, "custom")[0]:
+        return "approved"
+    if item.get("unsafe_reason") or item.get("approval_issue") == "invalid":
+        return "invalid"
+    if item.get("approval_issue") in ("missing", "unavailable"):
+        return "unavailable"
+    if item.get("approved") is False:
+        return "not_approved"
+    if item.get("enabled") is False:
+        return "disabled"
+    return "invalid"
+
+
 @app.route("/api/nuclei/status")
 def nuclei_status():
     binary = shutil.which(NUCLEI_BINARY)
@@ -3440,14 +3498,15 @@ def nuclei_status():
         except Exception:
             version = "unavailable"
     provenance = nuclei_template_provenance()
+    inventory = nuclei_template_inventory(refresh_custom=True)
     return jsonify({"available": bool(binary), "binary": binary, "version": version,
                     "official_templates": os.path.isdir(NUCLEI_OFFICIAL_TEMPLATES_DIR),
                     "official_template_ref": provenance.get("ref"),
                     "official_template_commit": provenance.get("commit"),
                     "official_template_provenance_verified": bool(provenance.get("verified")),
                     "custom_templates": os.path.isdir(NUCLEI_CUSTOM_TEMPLATES_DIR),
-                    "template_count": len(nuclei_template_inventory()),
-                    "custom_approved_count": sum(1 for x in nuclei_template_inventory() if x.get("source") == "custom" and x.get("approved") and x.get("enabled") and x.get("approval_hash") == x.get("sha256"))})
+                    "template_count": len(inventory),
+                    "custom_approved_count": sum(1 for x in inventory if x["source"] == "custom" and _custom_approval_status(x) == "approved")})
 
 
 @app.route("/api/network/resolve", methods=["POST"])
@@ -3466,7 +3525,17 @@ def nuclei_profiles():
 
 @app.route("/api/nuclei/templates")
 def nuclei_templates():
-    return jsonify({"templates": [{k: v for k, v in item.items() if k != "path"} for item in nuclei_template_inventory(request.args.get("refresh") == "1")]})
+    inventory = nuclei_template_inventory(request.args.get("refresh") == "1", refresh_custom=True)
+    templates = []
+    for item in inventory:
+        row = {k: v for k, v in item.items() if k != "path"}
+        if item["source"] == "custom":
+            row["approval_status"] = _custom_approval_status(item)
+        templates.append(row)
+    provenance = nuclei_template_provenance()
+    return jsonify(templates=templates, official_template_ref=provenance.get("ref"),
+                   official_template_commit=provenance.get("commit"),
+                   official_template_provenance_verified=provenance.get("verified") is True), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/api/nuclei/templates/preview", methods=["POST"])
@@ -3561,6 +3630,10 @@ def _nuclei_custom_action(action):
     item = next((x for x in nuclei_template_inventory(True) if x["source"] == "custom" and x["id"] == template_id), None)
     if not item:
         return jsonify({"error": "custom template not found"}), 404
+    if item.get("unsafe_reason") in ("invalid custom template identifier", "ambiguous custom template ID"):
+        return jsonify(error="Invalid custom template identifier."), 400
+    if action in ("approve", "enable") and (item.get("unsafe_reason") or item.get("approval_issue") in ("invalid", "unavailable")):
+        return jsonify(error="Check the template and approval record before continuing."), 400
     os.makedirs(NUCLEI_METADATA_DIR, exist_ok=True)
     meta_path = os.path.join(NUCLEI_METADATA_DIR, f"{template_id}.json")
     if action == "delete":
