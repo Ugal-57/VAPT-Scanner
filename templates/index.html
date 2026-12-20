@@ -618,13 +618,14 @@
           </div>
 
           <div style="margin-top:1.2rem">
-            <label class="input-label">WORDLIST PROFILES</label>
-            <div id="common-wordlist-profiles" class="tool-chips" aria-live="polite">
-              <label class="chip" style="color:var(--cyan);border-color:rgba(0,212,255,0.3)">
-                <input type="checkbox" value="common" disabled> Checking configuration…
-              </label>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap">
+              <span class="input-label" id="common-wordlist-title">WORDLIST PROFILES</span>
+              <button type="button" class="btn-secondary" id="common-wordlist-refresh"
+                      aria-controls="common-wordlist-profiles" disabled>Loading profiles…</button>
             </div>
-            <div class="target-chips-label" id="common-wordlist-summary" data-errors='{{ configuration_errors | default({}) | tojson }}'>Loading wordlist profiles…</div>
+            <div id="common-wordlist-profiles" class="tool-chips" role="group"
+                 aria-labelledby="common-wordlist-title" aria-busy="true" style="overflow-wrap:anywhere"></div>
+            <div class="target-chips-label" id="common-wordlist-summary" role="status" aria-live="polite" aria-atomic="true" data-errors='{{ configuration_errors | default({}) | tojson }}'>Loading wordlist profiles…</div>
           </div>
           <div class="target-chips-label">BUILT-IN PROFILE EXAMPLES</div>
           <div class="tool-chips">

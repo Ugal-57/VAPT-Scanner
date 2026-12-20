@@ -1194,10 +1194,11 @@ def test_dashboard_error_rendering_and_refresh():
         const assert = require('node:assert/strict');
         const rows = [], summary = {dataset:{errors:process.argv[1]},
           set innerHTML(value){throw Error('unsafe rendering')}};
-        const container = {replaceChildren(){rows.length=0}, append(row){rows.push(row)}};
+        const container = {style:{}, setAttribute(){}, querySelectorAll(){return rows.filter(row=>row.box.checked).map(row=>row.box)},
+          replaceChildren(){rows.length=0}, append(row){rows.push(row)}};
         const document = {
           getElementById: id => id.endsWith('summary') ? summary : container,
-          createElement: () => ({style:{}, append(box,text){this.text=text}}),
+          createElement: () => ({style:{}, append(box,text){this.box=box;this.text=text}}),
           createTextNode: text => text
         };
         const unsafe = '<img src=x onerror=alert(1)> /secret';
@@ -1214,7 +1215,8 @@ def test_dashboard_error_rendering_and_refresh():
           const slow = loadCommonWordlistProfiles();
           assert.equal(rows.length,0);
           for (next of [reply({error:unsafe},false),reply({error:unsafe,profiles:[valid]}),
-                        reply({error:unsafe},false,unsafe),reply({profiles:{}})]) {
+                        reply({error:unsafe},false,unsafe),reply({profiles:{}}),
+                        reply({profiles:[valid, {...valid, enabled:false}]})]) {
             await loadCommonWordlistProfiles();
             assert.equal(rows.length,0);
             assert.equal(commonWordlistProfiles.length,0);
@@ -1242,3 +1244,74 @@ def test_dashboard_error_catalog_in_template():
         page = app.index()
     catalog = page.split("data-errors='", 1)[1].split("'", 1)[0]
     assert json.loads(unescape(catalog)) == app._CONFIG_ERRORS
+
+
+@pytest.mark.parametrize("change", ["disabled", "unavailable", "invalid", "removed", "legacy"])
+def test_dashboard_manual_refresh_preserves_selection(change):
+    import shutil
+    if not shutil.which("node"):
+        pytest.skip("Node required for renderer test")
+    js = (Path(__file__).parent / "static/js/app.js").read_text(encoding="utf-8")
+    component = js[js.index("let commonWordlistProfiles"):js.index("function startCommonDirScan")]
+    stub = """
+        const document = {addEventListener(_,fn){init=fn},getElementById:id=>nodes[id],
+          createElement:()=>({style:{},append(box){this.box=box}}),createTextNode:text=>text};
+        let init;
+    """
+    subprocess.run(["node", "-e", stub + component + """
+        const assert = require('node:assert/strict');
+        const change = process.argv[1];
+        const rows = [], summary = {}, button = {addEventListener(_,fn){this.click=fn}};
+        const container = {style:{}, offsetHeight:80, setAttribute(key,val){this[key]=val},
+          querySelectorAll(){return rows.filter(box=>box.checked)},
+          replaceChildren(){rows.length=0}, append(label){rows.push(label.box)}};
+        const nodes = {'common-wordlist-summary':summary,'common-wordlist-profiles':container,
+          'common-wordlist-refresh':button};
+        let calls=0, reply;
+        function fetch(){calls++; return new Promise(resolve=>reply=resolve)}
+        function loaded(profiles){
+          reply({ok:true,json:async()=>({profiles})});
+          return new Promise(resolve=>setImmediate(resolve));
+        }
+        function checked(){return rows.filter(box=>box.checked).map(box=>box.value)}
+        function profile(id){return {id,enabled:true,installed:true,installation:'installed',availability:'available'}}
+        const original = [profile('common'), profile('extra')];
+        (async()=>{
+          init();
+          assert(button.disabled);
+          assert.equal(container['aria-busy'],'true');
+          await loaded(original);
+          assert.deepEqual(checked(),['common']);
+          rows[0].checked=false; rows[1].checked=true;
+          button.click(); button.click(); button.click();
+          assert.equal(calls,2);
+          assert.equal(rows.length,0);
+          await loaded([...original,profile('new')]);
+          assert.deepEqual(checked(),['extra']);
+          assert.equal(rows.length,3);
+          button.click();
+          reply({ok:false,headers:{get:()=>null}});
+          await new Promise(resolve=>setImmediate(resolve));
+          assert.match(button.textContent,/Retry/);
+          assert.equal(rows.length,0);
+          button.click();
+          await loaded(original);
+          assert.deepEqual(checked(),['extra']);
+          const extra = profile('extra');
+          if(change==='disabled') extra.enabled=false;
+          if(['invalid','unavailable'].includes(change)) Object.assign(extra,{installed:false,availability:change});
+          if(change==='legacy') delete extra.availability;
+          button.click();
+          await loaded(change==='removed'?[]:[extra]);
+          assert.equal(container['aria-busy'],'false');
+          if(change==='legacy') {
+            assert.deepEqual(checked(),['extra']);
+            assert.match(summary.textContent,/lack file verification/);
+          } else {
+            assert.deepEqual(checked(),[]);
+            assert.match(summary.textContent,/0 ready.*Cleared 1/);
+            button.click(); await loaded(original);
+            assert.deepEqual(checked(),[]);
+          }
+        })().catch(error=>{console.error(error);process.exitCode=1});
+    """, change], check=True)

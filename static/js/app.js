@@ -926,7 +926,7 @@ function wordlistStatus(profile) {
   return { selectable, ready: selectable && !legacy, text: labels.join(' · ') };
 }
 
-function renderCommonWordlistProfiles(profiles) {
+function renderCommonWordlistProfiles(profiles, selected = null) {
   const container = document.getElementById('common-wordlist-profiles');
   const summary = document.getElementById('common-wordlist-summary');
   if (!container || !summary) return;
@@ -944,7 +944,7 @@ function renderCommonWordlistProfiles(profiles) {
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox'; checkbox.value = profile.id;
     checkbox.disabled = !selectable;
-    checkbox.checked = selectable && profile.id === 'common';
+    checkbox.checked = selectable && (selected === null ? profile.id === 'common' : selected.has(profile.id));
     checkbox.title = profile.description || status;
     const name = profile.display_name || profile.id || 'Unknown profile';
     const detail = profile.description ? ` — ${profile.category}: ${profile.description} (${profile.entry_count})` : '';
@@ -958,23 +958,56 @@ function renderCommonWordlistProfiles(profiles) {
 }
 
 let wordlistRequest = 0;
+let wordlistSelection = null;
+let wordlistLoaded = false;
+let restoreWordlistFocus = false;
+
+function setWordlistState(state) {
+  const button = document.getElementById('common-wordlist-refresh');
+  const container = document.getElementById('common-wordlist-profiles');
+  const loading = state === 'loading';
+  if (loading && !button.disabled) restoreWordlistFocus = document.activeElement === button;
+  button.disabled = loading;
+  button.textContent = loading ? 'Loading profiles…' : state === 'error' ? 'Retry loading profiles' : 'Refresh profiles';
+  container.setAttribute('aria-busy', String(loading));
+  if (!loading) {
+    container.style.minHeight = '';
+    if (restoreWordlistFocus && document.activeElement === document.body) {
+      button.focus({preventScroll: true});
+    }
+    restoreWordlistFocus = false;
+  }
+}
+
+function clearWordlistRows() {
+  const container = document.getElementById('common-wordlist-profiles');
+  if (wordlistLoaded) {
+    wordlistSelection = new Set(Array.from(container.querySelectorAll('input:checked'), input => input.value));
+    wordlistLoaded = false;
+  }
+  renderCommonWordlistProfiles([]);
+}
 
 function showWordlistError(code) {
   if (code !== 'selection') {
     ++wordlistRequest;
-    renderCommonWordlistProfiles([]);
+    clearWordlistRows();
+    setWordlistState('error');
   }
   const summary = document.getElementById('common-wordlist-summary');
   const messages = JSON.parse(summary?.dataset?.errors || '{}');
   const message = Object.prototype.hasOwnProperty.call(messages, code) ? messages[code] :
-    'Could not verify wordlists. Check your sign-in and reload. If this continues, ask an administrator to check the registry.';
+    'Could not verify wordlists. Check your sign-in and retry. If this continues, ask an administrator to check the registry.';
   if (summary && code !== 'selection') summary.textContent = message;
   return message;
 }
 
 async function loadCommonWordlistProfiles() {
   const request = ++wordlistRequest;
-  renderCommonWordlistProfiles([]);
+  const container = document.getElementById('common-wordlist-profiles');
+  container.style.minHeight = container.offsetHeight + 'px';
+  setWordlistState('loading');
+  clearWordlistRows();
   const summary = document.getElementById('common-wordlist-summary');
   if (summary) summary.textContent = 'Loading wordlist profiles…';
   try {
@@ -982,16 +1015,39 @@ async function loadCommonWordlistProfiles() {
     const payload = response.ok ? await response.json() : null;
     if (request !== wordlistRequest) return;
     if (!response.ok || !Array.isArray(payload?.profiles) || 'error' in payload) {
-      showWordlistError(response.headers.get('X-Configuration-Error'));
+      const code = response.headers.get('X-Configuration-Error');
+      showWordlistError(code === 'selection' ? null : code);
       return;
     }
-    renderCommonWordlistProfiles(payload.profiles);
+    // An ambiguous ID could restore a selection against conflicting policies.
+    const ids = payload.profiles.map(row => row?.id).filter(id => typeof id === 'string' && id.trim());
+    if (new Set(ids).size !== ids.length) {
+      showWordlistError();
+      return;
+    }
+    renderCommonWordlistProfiles(payload.profiles, wordlistSelection);
+    wordlistLoaded = true;
+    if (wordlistSelection) {
+      const retained = container.querySelectorAll('input:checked').length;
+      const removed = wordlistSelection.size - retained;
+      if (removed > 0) {
+        summary.textContent += ' Cleared ' + removed + ' previously selected profile' +
+          (removed === 1 ? '' : 's') + ' (no longer selectable).';
+      }
+    }
+    setWordlistState('ready');
   } catch {
     if (request === wordlistRequest) showWordlistError();
   }
 }
 
-document.addEventListener('DOMContentLoaded', loadCommonWordlistProfiles);
+document.addEventListener('DOMContentLoaded', () => {
+  const refresh = document.getElementById('common-wordlist-refresh');
+  refresh.addEventListener('click', () => {
+    if (!refresh.disabled) loadCommonWordlistProfiles();
+  });
+  loadCommonWordlistProfiles();
+});
 
 function startCommonDirScan() {
   let targetUrl = '';

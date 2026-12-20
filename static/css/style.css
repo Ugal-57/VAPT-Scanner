@@ -227,6 +227,13 @@ body {
   font-size: 0.78rem; cursor: pointer; transition: all 0.2s; white-space: nowrap;
 }
 .btn-secondary:hover { background: rgba(0,212,255,0.08); border-color: var(--cyan); }
+#common-wordlist-refresh { min-height: 44px; }
+#common-wordlist-refresh:disabled { cursor: wait; color: #a3b2c7; }
+#common-wordlist-refresh:focus-visible,
+#common-wordlist-profiles input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+#common-wordlist-summary { color: #a3b2c7; font-size: .78rem; line-height: 1.6; letter-spacing: .02em; }
+#common-wordlist-profiles .chip { line-height: 1.6; border-radius: var(--radius); padding: .45rem .7rem; }
+#common-wordlist-profiles .chip:has(input:disabled) { background: var(--bg3); border-style: dashed; }
 .btn-secondary--green { color: var(--green); border-color: rgba(0,255,140,0.3); }
 .btn-secondary--green:hover { background: rgba(0,255,140,0.08); border-color: var(--green); }
 .btn-secondary--red { color: var(--red); border-color: rgba(255,68,102,0.3); }
