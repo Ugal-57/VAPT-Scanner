@@ -670,31 +670,97 @@
         <div class="card results-card" id="common-results-card" style="display:none">
           <div class="results-header">
             <div>
-              <h2 class="results-title">Common Directories Found</h2>
-              <div class="module-subtitle" id="common-results-status" aria-live="polite"></div>
+              <h2 class="results-title" id="report-title">Common Directories Found</h2>
+              <div class="module-subtitle" id="report-reference"></div>
+              <div class="module-subtitle" id="common-results-status" tabindex="-1" aria-live="polite"></div>
             </div>
             <div class="results-actions">
-              <button class="btn-secondary" id="btn-dl-common"
+              <button class="btn-secondary" id="btn-dl-common" disabled
                 style="color:var(--cyan);border-color:rgba(0,212,255,0.3)"
                 onclick="downloadCommonFindings()">
-                ↓ Download Report
+                ↓ Original text report
               </button>
             </div>
           </div>
-          <div id="common-findings-container">
-            <table class="results-table" id="common-findings-table">
+          <div id="report-review" hidden>
+            <div class="report-controls">
+              <label>Search saved records <input id="report-search" type="search" oninput="reviewReport()"></label>
+              <button class="btn-secondary" onclick="clearReportSearch()">Clear search</button>
+              <label>Sort by
+                <select id="report-sort" onchange="reviewReport()">
+                  <option value="">Original order</option>
+                  <option value="url">URL</option><option value="code">HTTP code</option>
+                  <option value="length">Size</option><option value="words">Words</option>
+                  <option value="lines">Lines</option><option value="content_type">Content type</option>
+                  <option value="redirect">Redirect</option><option value="host">Host</option>
+                  <option value="timestamp">Timestamp</option>
+                </select>
+              </label>
+              <label>Order
+                <select id="report-direction" onchange="reviewReport()">
+                  <option value="1">Ascending</option><option value="-1">Descending</option>
+                </select>
+              </label>
+            </div>
+            <div class="report-controls">
+              <label>HTTP
+                <select id="report-http" onchange="reviewReport()">
+                  <option value="">Any status</option><option value="1">1xx</option>
+                  <option value="2">2xx</option><option value="3">3xx</option>
+                  <option value="4">4xx</option><option value="5">5xx</option>
+                  <option value="missing">Unknown</option>
+                </select>
+              </label>
+              <label>Size
+                <select id="report-size" onchange="reviewReport()">
+                  <option value="">Any size</option><option value="empty">Zero bytes</option>
+                  <option value="positive">Nonzero</option><option value="missing">Unknown</option>
+                </select>
+              </label>
+              <button class="btn-secondary" onclick="resetReportFilters()">Reset filters</button>
+              <label>Rows per page
+                <select id="report-limit" onchange="pageReport('size')">
+                  <option>25</option><option selected>50</option><option>100</option>
+                </select>
+              </label>
+              <button class="btn-secondary" id="page-first" onclick="pageReport('first')">First</button>
+              <button class="btn-secondary" id="page-prev" onclick="pageReport('prev')">Previous</button>
+              <button class="btn-secondary" id="page-next" onclick="pageReport('next')">Next</button>
+              <button class="btn-secondary" id="page-last" onclick="pageReport('last')">Last</button>
+              <span id="report-range" role="status" tabindex="-1"></span>
+            </div>
+            <div class="report-controls">
+              <label>Export scope
+                <select id="report-scope">
+                  <option value="all">All stored records</option>
+                  <option value="matching">All matching records</option>
+                  <option value="page">Current page</option>
+                </select>
+              </label>
+              <button class="btn-secondary" onclick="exportReport('json')">Export JSON</button>
+              <button class="btn-secondary" onclick="exportReport('csv')">Export CSV</button>
+              <span id="export-status" role="status"></span>
+            </div>
+          <div id="common-findings-container" tabindex="0" role="region" aria-label="Saved results, scroll for more columns">
+            <table class="results-table" id="common-findings-table" aria-label="Saved directory records">
               <thead>
                 <tr>
                   <th>#</th>
                   <th>Path / URL</th>
                   <th>HTTP Code</th>
                   <th>Size</th>
+                  <th>Words</th>
+                  <th>Lines</th>
+                  <th>Content type</th>
                   <th>Redirect</th>
+                  <th>Host</th>
+                  <th>Timestamp</th>
                   <th>Action</th>
                 </tr>
               </thead>
               <tbody id="common-findings-tbody"></tbody>
             </table>
+          </div>
             <div class="no-findings" id="common-no-findings-msg" style="display:none">
               <span class="no-findings-icon">✓</span>
               <span>No common directories found.</span>
@@ -913,7 +979,7 @@
   <aside class="history-panel" id="history-panel">
     <div class="history-header">
       <span>Scan History</span>
-      <button class="btn-icon-only" onclick="toggleHistory()">✕</button>
+      <button class="btn-icon-only" aria-label="Close history" onclick="toggleHistory()">✕</button>
     </div>
     <div class="history-list" id="history-list">
       <div class="history-empty">No scans yet</div>
@@ -982,6 +1048,7 @@
   </div>
 
   <script src="/static/js/state_domains.js"></script>
+  <script src="/static/js/saved-results.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>

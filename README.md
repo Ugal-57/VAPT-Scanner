@@ -672,6 +672,25 @@ Relevant endpoints are `/api/nuclei/status`, `/api/nuclei/profiles`,
 `/api/nuclei/cancel/<job_id>`, and the authenticated custom-template upload,
 validation, approval, enable/disable, delete and update endpoints.
 
+### Reviewing saved directory reports
+
+Open Sessions and select a common or hostname directory report. A stop
+request can show Finalizing until the worker publishes its results. The
+report shows its job ID, status and known timestamps. A dash means unknown.
+Repeated observations keep their own rows, including identical observations.
+
+Search, HTTP class and size filters operate on the loaded report. Select
+Original order to clear sorting. Reset filters keeps the search and sort.
+Use the scope selector before exporting JSON or CSV. All matching records
+includes every matching page. CSV uses blank missing values and prefixes
+formula-like text with an apostrophe. Structured exports omit URL queries,
+fragments and private job fields. Review files before sharing. The original
+authenticated text download is unchanged in scope and may contain sensitive data.
+
+Session history depends on the running server. Mounted files can survive a
+restart, but the session index does not. See the [saved report audit](docs/PHASE_3_FINAL_AUDIT.md)
+for compatibility, test evidence, storage and recovery details.
+
 ### Administrative configuration and offline checks
 
 The catalog reports effective `approval_status`. Authorization rechecks custom

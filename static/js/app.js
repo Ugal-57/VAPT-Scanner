@@ -153,6 +153,10 @@ function classifyLine(line) {
 }
 
 function el(tag, props = {}, children = []) {
+  if (tag === 'a' && props.href !== undefined) {
+    if (!SavedResults.link(props.href)) return el('span', {}, props.title === 'Open' ? ['—'] : children);
+    props = {...props, rel:'noopener noreferrer'};
+  }
   const element = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (k === 'className') element.className = v;
@@ -187,6 +191,7 @@ function startElapsed(timerKey, statId, startTimeStr) {
   state[timerKey] = setInterval(() => {
     const s = Math.floor((Date.now() - start) / 1000);
     const el = document.getElementById(statId);
+    if (timerKey === 'commonElapsedTimer' && SavedResults.selection) return;
     if (el) el.textContent = s < 60 ? `${s}s` : `${Math.floor(s/60)}m${s%60}s`;
   }, 1000);
 }
@@ -540,15 +545,16 @@ function renderSubTable(tab) {
 }
 
 // ─── Authenticated Download Helper ───────────────────────
-async function authenticatedDownload(filePath) {
+async function authenticatedDownload(filePath, report) {
   const url = `/api/download?path=${encodeURIComponent(filePath)}`;
   let response;
   try {
     response = await fetch(url); // fetch is patched — injects Authorization header
   } catch (err) {
-    toast('Download failed: network error', true);
+    if (!report || report === state.commonResults) toast('Download failed: network error', true);
     return;
   }
+  if (report && report !== state.commonResults) return;
   if (response.status === 401) {
     // The patched fetch already prompted for a new token on 401;
     // if we still get here the user cancelled — don't download the error JSON.
@@ -559,7 +565,14 @@ async function authenticatedDownload(filePath) {
     toast('Download failed (server error)', true);
     return;
   }
-  const blob = await response.blob();
+  let blob;
+  try {
+    blob = await response.blob();
+  } catch {
+    if (!report || report === state.commonResults) toast('Download interrupted. Retry.', true);
+    return;
+  }
+  if (report && report !== state.commonResults) return;
   const objectUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   // Derive a safe filename from Content-Disposition or the path itself
@@ -670,7 +683,7 @@ function refreshHistory() {
           ? `Alive: ${s.result_summary?.alive_count ?? '—'}`
           : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
         const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
-        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status));
+        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && !s.result_pending && (s.status === 'CANCELLED' || ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status)));
         const canJump    = s.status === 'running';
         const isClickable = canLoad || canJump;
 
@@ -684,7 +697,7 @@ function refreshHistory() {
         const itemEl = el('div', { className: itemClass }, [
           el('div', { className: 'history-item-top' }, [
             el('div', { className: 'history-item-type' }, [typeText]),
-            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.status.toUpperCase()])
+            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.result_pending ? 'FINALIZING' : s.status.toUpperCase()])
           ]),
           el('div', { className: 'history-item-domain' }, [s.domain]),
           el('div', { className: 'history-item-meta' }, [`${meta} · ${dt}`])
@@ -706,6 +719,7 @@ function refreshHistory() {
 
 // ─── Jump to a currently-running scan ────────────────────
 window.jumpToRunning = function(jobId, type, createdAt) {
+  beginHistorySelection(type);
   if (type === 'subdomain') {
     switchTab('subdomain');
     document.getElementById('sub-terminal-card').style.display = 'block';
@@ -744,7 +758,11 @@ window.jumpToRunning = function(jobId, type, createdAt) {
     document.getElementById('dir-badge').className = 'module-badge module-badge--running module-badge--orange';
     document.getElementById('start-common-btn').disabled = true;
     document.getElementById('stop-common-btn').style.display = 'flex';
-    if (!state.commonJob || state.commonJob.id !== jobId) {
+    SavedResults.selection = null;
+    state.reportJob = null;
+    state.commonResults = { findings: [], _outputFile: null };
+    document.getElementById('common-results-card').style.display = 'none';
+    if (state.commonJob?.id !== jobId || state.commonJob.status !== 'running') {
       document.getElementById('common-terminal').innerHTML = '';
       state.commonJob = { id: jobId, status: 'running' };
       startElapsed('commonElapsedTimer', 'common-stat-elapsed', createdAt);
@@ -769,13 +787,34 @@ window.jumpToRunning = function(jobId, type, createdAt) {
 }
 
 // ─── Load history item into UI ───────────────────────────
+let historyVersion = 0;
+function beginHistorySelection(type) {
+  // An outstanding directory response must not take focus or change the
+  // shared badge after a different module has been selected.
+  if (!['commondir','hostscan'].includes(type) && SavedResults.selection && !state.reportJob) {
+    SavedResults.selection = null;
+    document.getElementById('common-results-card').style.display = 'none';
+  }
+  if (type === 'dirscan') switchDirSubTab('sensitive');
+  return ++historyVersion;
+}
+
 function loadHistoryItem(jobId, type) {
+  const version = historyVersion;
+  if (type === 'dirscan') {
+    state.dirResults = {findings:[]};
+    document.getElementById('dir-results-card').style.display = 'none';
+  } else if (type === 'subdomain') {
+    state.subResults = {alive:[], all:[]};
+    document.getElementById('sub-results-card').style.display = 'none';
+  }
   toast('Loading results...');
 
   fetch(`/api/jobs/${jobId}/status`)
     .then(r => r.json())
     .then(job => {
-      if (job.error) { toast('Could not load job: ' + job.error, true); return; }
+      if (version !== historyVersion) return;
+      if (job.error || job.id !== jobId || job.type !== type) throw Error();
       const result = job.result || {};
 
       if (type === 'subdomain') {
@@ -811,6 +850,7 @@ function loadHistoryItem(jobId, type) {
         fetch(`/api/results/subdomains/${encodeURIComponent(domain)}`)
           .then(r => r.json())
           .then(data => {
+            if (version !== historyVersion) return;
             state.subResults = { alive: data.alive || [], all: data.all_subdomains || [] };
             state.subResults._allFile = data.all_file;
             state.subResults._aliveFile = data.alive_file;
@@ -825,7 +865,7 @@ function loadHistoryItem(jobId, type) {
             // Close history panel
             document.getElementById('history-panel').classList.remove('open');
           })
-          .catch(() => toast('Could not load subdomain list', true));
+          .catch(() => version === historyVersion && toast('Could not load subdomain list', true));
 
       } else if (type === 'dirscan') {
         switchTab('dirscan');
@@ -859,7 +899,7 @@ function loadHistoryItem(jobId, type) {
         document.getElementById('history-panel').classList.remove('open');
       }
     })
-    .catch(e => toast('Failed to load results: ' + e.message, true));
+    .catch(() => version === historyVersion && toast('Could not load report', true));
 }
 
 // ─── Stop Scan ───────────────────────────────────────────
@@ -876,7 +916,7 @@ function stopScan(type) {
     .then(r => r.json())
     .then(data => {
       if (data.error) { toast(data.error, true); return; }
-      toast('■ Scan stopped.');
+      toast('Stop requested. Waiting for final results.');
       // UI reset handled by SSE done event (status=stopped)
     })
     .catch(e => toast('Stop failed: ' + e.message, true));
@@ -1092,12 +1132,16 @@ function startCommonDirScan() {
   document.getElementById('common-terminal-card').style.display = 'block';
   document.getElementById('common-stats-row').style.display = 'grid';
   document.getElementById('common-results-card').style.display = 'none';
+  historyVersion++;
+  SavedResults.selection = null;
+  state.reportJob = null;
   state.commonResults = { findings: [], _outputFile: null };
   const commonStatus = document.getElementById('common-results-status');
   if (commonStatus) commonStatus.textContent = '';
   document.getElementById('common-stat-scanned').textContent = '0';
   document.getElementById('common-stat-found').textContent = '0';
   document.getElementById('common-stat-elapsed').textContent = '0s';
+  document.getElementById('hostscan-target-banner').style.display = 'none';
   document.getElementById('common-terminal-title').textContent = `bash — common_dir_scan.sh (${selectedEntries} source entries)`;
   document.getElementById('dir-badge').textContent = 'RUNNING';
   document.getElementById('dir-badge').className = 'module-badge module-badge--running';
@@ -1150,19 +1194,20 @@ function streamCommonJob(jobId) {
   let foundCount = 0;
 
   sse.onmessage = (e) => {
+    if (state.commonJob?.id !== jobId || SavedResults.terminal.includes(state.commonJob.status)) { sse.close(); return; }
     const data = JSON.parse(e.data);
 
-    if (data.error) { termAppend('common-terminal', '[ERROR] ' + data.error); sse.close(); return; }
+    if (data.error || (data.id && data.id !== jobId)) { sse.onerror(); return; }
 
     if (data.line) {
       termAppend('common-terminal', data.line);
       if (data.line.includes('[*] Scanning:')) {
         scannedCount++;
-        document.getElementById('common-stat-scanned').textContent = scannedCount;
+        if (!SavedResults.selection) document.getElementById('common-stat-scanned').textContent = scannedCount;
       }
       if (data.line.includes('[FOUND]')) {
         foundCount++;
-        document.getElementById('common-stat-found').textContent = foundCount;
+        if (!SavedResults.selection) document.getElementById('common-stat-found').textContent = foundCount;
       }
     }
 
@@ -1171,6 +1216,13 @@ function streamCommonJob(jobId) {
       sse.close();
       stopElapsed('commonElapsedTimer');
       state.commonJob.status = data.status;
+      if (state.hostscanJob?.id === jobId) state.hostscanJob.status = data.status;
+      document.getElementById('start-common-btn').disabled = false;
+      document.getElementById('stop-common-btn').style.display = 'none';
+      refreshHistory();
+      if (SavedResults.selection) return;
+      state.reportJob = { id: jobId, status: data.status, created_at: data.created_at,
+        finished_at: data.finished_at, report_available: data.report_available };
 
       if (data.status === 'completed') {
         document.getElementById('dir-badge').textContent = 'DONE';
@@ -1180,16 +1232,20 @@ function streamCommonJob(jobId) {
         document.getElementById('dir-badge').className = 'module-badge module-badge--failed';
       }
       loadCommonDirResults(data.result || {}, data.status);
-      document.getElementById('start-common-btn').disabled = false;
-      document.getElementById('stop-common-btn').style.display = 'none';
-      refreshHistory();
     }
   };
 
   sse.onerror = () => {
     termAppend('common-terminal', '[ERROR] Connection to server lost.');
     sse.close();
-    resetCommonBtn();
+    if (state.commonJob?.id !== jobId) return;
+    if (SavedResults.terminal.includes(state.commonJob.status)) return;
+    state.commonJob.status = 'unknown';
+    if (state.hostscanJob?.id === jobId) state.hostscanJob.status = 'unknown';
+    stopElapsed('commonElapsedTimer');
+    document.getElementById('start-common-btn').disabled = false;
+    document.getElementById('stop-common-btn').style.display = 'none';
+    if (!SavedResults.selection) document.getElementById('dir-badge').textContent = 'STATUS UNKNOWN';
   };
 }
 
@@ -1209,74 +1265,147 @@ function commonScanStatusMessage(status, findingsCount) {
 
 function loadCommonDirResults(result, status = 'completed') {
   const safeResult = result && typeof result === 'object' ? result : {};
-  const findings = Array.isArray(safeResult.findings) ? safeResult.findings : [];
-  state.commonResults = { findings, _outputFile: safeResult.output_file || null };
+  const normalized = SavedResults.normalize(safeResult.findings);
+  const findings = normalized.rows;
+  const malformed = normalized.malformed + (Number.isSafeInteger(safeResult.malformed) && safeResult.malformed > 0 ? safeResult.malformed : 0);
+  const hasText = findings.length && state.reportJob?.report_available !== false &&
+    typeof safeResult.output_file === 'string' && safeResult.output_file.trim();
+  state.commonResults = { findings, valid: !normalized.invalid, _outputFile: hasText ? safeResult.output_file : null };
 
+  document.getElementById('btn-dl-common').disabled = !state.commonResults._outputFile;
   document.getElementById('common-stat-found').textContent = findings.length;
   const statusEl = document.getElementById('common-results-status');
-  if (statusEl) statusEl.textContent = commonScanStatusMessage(status, findings.length);
+  statusEl.textContent = normalized.invalid ? commonScanStatusLabel(status) + ' — Report data unavailable.'
+    : commonScanStatusMessage(status, findings.length) + (malformed ? ' Invalid records skipped: ' + malformed : '');
   document.getElementById('common-results-card').style.display = 'block';
-  renderCommonFindingsTable(findings);
+  const job = state.reportJob || {};
+  if (findings.length && !hasText) statusEl.textContent += ' Original text report unavailable.';
+  const hostMode = job.type === 'hostscan' || safeResult.scan_type === 'hostscan';
+  document.getElementById('report-title').textContent = hostMode ? 'Hostname directory report' : 'Common directory report';
+  document.getElementById('report-reference').textContent = 'Job ' + (job.id || '—') +
+    ' · Created ' + (job.created_at || '—') + ' · Finished ' + (job.finished_at || '—');
+  document.getElementById('report-review').hidden = !!normalized.invalid;
+  for (const key of ['search','sort','http','size']) document.getElementById('report-' + key).value = '';
+  document.getElementById('report-direction').value = '1';
+  document.getElementById('report-scope').value = 'all';
+  document.getElementById('export-status').textContent = '';
+  reviewReport();
 
+  if (SavedResults.selection) return;
   if (findings.length > 0) toast(`📂 ${findings.length} common directories available (${commonScanStatusLabel(status)}).`);
+  else if (normalized.invalid || malformed) toast('Some report data could not be read.', true);
   else if (status === 'completed') toast('✓ No common directories found.');
   else toast(`${commonScanStatusLabel(status)} — no matching paths were collected.`, true);
 }
 
-function renderCommonFindingsTable(findings) {
+function clearReportSearch() {
+  const input = document.getElementById('report-search');
+  input.value = '';
+  reviewReport();
+  input.focus();
+}
+
+function resetReportFilters() {
+  document.getElementById('report-http').value = '';
+  document.getElementById('report-size').value = '';
+  reviewReport();
+}
+
+function reviewReport() {
+  const report = state.commonResults;
+  const value = key => document.getElementById('report-' + key).value;
+  document.getElementById('report-direction').disabled = !value('sort');
+  const order = value('sort') + value('direction');
+  if (report.order !== order) {
+    report.order = order;
+    report.ordered = SavedResults.order(report.findings, value('sort'), Number(value('direction')));
+  }
+  report.matches = SavedResults.match(report.ordered, value('search'), value('http'), value('size'));
+  pageReport('first');
+}
+
+function pageReport(action) {
+  const report = state.commonResults;
+  const limit = Number(document.getElementById('report-limit').value);
+  const view = SavedResults.page(report, limit, action);
+  report.page = view.page;
+  report.visible = view.rows;
+  const labels = {all:'All stored records', matching:'All matching records', page:'Current page'};
+  for (const option of document.getElementById('report-scope').options) {
+    option.textContent = labels[option.value] + ' (' + SavedResults.scope(report, option.value).length + ')';
+  }
+  const range = document.getElementById('report-range');
+  range.textContent = 'Page ' + (view.pages ? view.page + 1 : 0) + ' of ' + view.pages +
+    ' · Showing ' + (view.rows.length ? view.start + 1 : 0) + '–' + (view.start + view.rows.length) +
+    ' · ' + report.matches.length + ' matching · ' + report.findings.length + ' stored';
+  const active = document.activeElement;
+  for (const key of ['first','prev','next','last']) {
+    const button = document.getElementById('page-' + key);
+    button.disabled = ['first','prev'].includes(key) ? !view.page : view.page + 1 >= view.pages;
+    if (button.disabled && button === active) range.focus({preventScroll:true});
+  }
+  renderCommonFindingsTable(view.rows, view.start);
+}
+
+function renderCommonFindingsTable(findings, offset = 0) {
   const tbody = document.getElementById('common-findings-tbody');
   const noMsg = document.getElementById('common-no-findings-msg');
   tbody.innerHTML = '';
-
-  if (!findings || findings.length === 0) {
-    const message = noMsg.querySelector('span:last-child');
-    if (message) {
-      const status = document.getElementById('common-results-status')?.textContent || '';
-      message.textContent = status.includes('Completed') ? 'No common directories found.' : 'No matching paths were collected before the scan ended.';
-    }
-    noMsg.style.display = 'flex';
-    return;
-  }
-  noMsg.style.display = 'none';
-
-  findings.forEach((item, i) => {
-    const url      = typeof item === 'object' ? (item.url || '') : item;
-    const code     = typeof item === 'object' ? (item.code || '?') : '?';
-    const length   = typeof item === 'object' ? (item.length !== undefined ? item.length : '—') : '—';
-    const redirect = typeof item === 'object' ? (item.redirect || '') : '';
-
-    const badgeClass = code === '200' ? 'badge-alive'
-                     : code === '301' || code === '302' ? 'badge-redirect'
-                     : code === '403' ? 'badge-exposed'
-                     : 'badge-sub';
-
-    const redirectEl = redirect
-      ? el('a', {href: redirect, target: '_blank', rel: 'noopener', style: 'color:var(--cyan);font-size:0.78rem;font-family:var(--mono);'}, [`→ ${redirect}`])
-      : el('span', {style: 'color:var(--text-dim);font-size:0.75rem;'}, ['—']);
-
-    const tr = el('tr', {}, [
-      el('td', {className: 'num'}, [i + 1]),
-      el('td', {className: 'host'}, [
-        el('a', {href: url, target: '_blank', rel: 'noopener'}, [url])
-      ]),
-      el('td', {}, [
-        el('span', {className: `badge ${badgeClass}`}, [code])
-      ]),
-      el('td', {style: 'font-family:var(--mono);font-size:0.8rem;color:var(--text-secondary);'}, [
-        length !== '—' ? `${length} B` : '—'
-      ]),
-      el('td', {}, [redirectEl]),
-      el('td', {}, [
-        el('a', {href: url, target: '_blank', rel: 'noopener', className: 'btn-icon-only', title: 'Open'}, ['↗'])
-      ])
-    ]);
-    tbody.appendChild(tr);
+  noMsg.style.display = findings.length ? 'none' : 'flex';
+  noMsg.querySelector('span:last-child').textContent = state.commonResults.findings.length ? 'No matches. Clear search or filters.' : 'No readable records in this report.';
+  const fragment = document.createDocumentFragment();
+  const cell = value => el('td', {}, [value ?? '—']);
+  const link = value => value ? el('a', {href:value, target:'_blank'}, [value]) : '—';
+  findings.forEach((r, i) => {
+    const badge = r.code === 200 ? 'badge-alive' : [301,302].includes(r.code) ? 'badge-redirect'
+      : r.code === 403 ? 'badge-exposed' : 'badge-sub';
+    fragment.appendChild(el('tr', {}, [
+      el('td', {className:'num'}, [offset + i + 1]),
+      el('td', {className:'host'}, [link(r.url)]),
+      cell(el('span', {className:'badge ' + badge}, [r.code ?? '—'])),
+      cell(SavedResults.size(r.length)), cell(r.words), cell(r.lines), cell(r.content_type),
+      cell(link(r.redirect)), cell(r.host), cell(r.timestamp),
+      cell(el('a', {href:r.url, target:'_blank', className:'btn-icon-only', title:'Open', 'aria-label':'Open in new tab'}, ['↗']))
+    ]));
   });
+  tbody.appendChild(fragment);
+}
+
+async function exportReport(format) {
+  const report = state.commonResults;
+  const job = state.reportJob;
+  const label = document.getElementById('export-status');
+  if (!job?.id || !report.visible || report.exporting || !report.valid) return;
+  const scope = document.getElementById('report-scope').value;
+  const rows = SavedResults.scope(report, scope);
+  report.exporting = true;
+  label.textContent = 'Checking access…';
+  try {
+    const response = await fetch('/api/jobs/' + encodeURIComponent(job.id) + '/report-access', {cache:'no-store'});
+    const access = await response.json();
+    if (report !== state.commonResults) return;
+    if (!response.ok || access.id !== job.id || access.status !== job.status) throw Error();
+    const file = SavedResults.serialize(job, rows, scope, format);
+    const url = URL.createObjectURL(new Blob([file.data], {type:file.mime + ';charset=utf-8'}));
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name;
+      a.click();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    label.textContent = '';
+  } catch {
+    if (report === state.commonResults) label.textContent = 'Export unavailable. Reopen the report and retry.';
+  } finally {
+    report.exporting = false;
+  }
 }
 
 function downloadCommonFindings() {
   if (!state.commonResults._outputFile) { toast('No findings file available', true); return; }
-  authenticatedDownload(state.commonResults._outputFile);
+  authenticatedDownload(state.commonResults._outputFile, state.commonResults);
 }
 
 // ─── Init ─────────────────────────────────────────────────
@@ -1646,31 +1775,41 @@ window.loadSubdomainResults = function(result) {
 // ─── Patch: history item restore for commondir type ──────
 const _origLoadHistoryItem = loadHistoryItem;
 window.loadHistoryItem = function(jobId, type) {
-  if (type !== 'commondir') { _origLoadHistoryItem(jobId, type); return; }
-
-  toast('Loading common dir results...');
-  fetch(`/api/jobs/${jobId}/status`)
-    .then(r => r.json())
-    .then(job => {
-      if (job.error) { toast('Could not load job', true); return; }
-      switchTab('dirscan');
-      switchDirSubTab('common');
-
-      const result = job.result || {};
-      const findings = result.findings || [];
-      state.commonResults = { findings, _outputFile: result.output_file };
-
-      document.getElementById('common-stats-row').style.display = 'grid';
-      document.getElementById('common-stat-found').textContent = findings.length;
-      document.getElementById('common-stat-scanned').textContent = '—';
-      document.getElementById('common-stat-elapsed').textContent = '—';
-      document.getElementById('dir-badge').textContent = job.status === 'completed' ? 'DONE' : commonScanStatusLabel(job.status);
-      document.getElementById('dir-badge').className = job.status === 'completed' ? 'module-badge module-badge--done' : 'module-badge module-badge--failed';
-      document.getElementById('common-terminal-card').style.display = 'none';
-      loadCommonDirResults(result, job.status);
-      document.getElementById('history-panel').classList.remove('open');
-    })
-    .catch(e => toast('Failed: ' + e.message, true));
+  if (!['commondir','hostscan'].includes(type)) return _origLoadHistoryItem(jobId, type);
+  switchTab('dirscan');
+  switchDirSubTab('common');
+  document.getElementById('history-panel').classList.remove('open');
+  document.getElementById('common-terminal-card').style.display = 'none';
+  document.getElementById('hostscan-target-banner').style.display = 'none';
+  return SavedResults.select(jobId, type, fetch, (message, job) => {
+    state.reportJob = job && { id: job.id, type: job.type, status: job.status,
+      created_at: job.created_at, finished_at: job.finished_at, report_available: job.report_available };
+    if (job && state.commonJob?.id === jobId) {
+      state.commonJob.status = job.status;
+      if (state.hostscanJob?.id === jobId) state.hostscanJob.status = job.status;
+      stopElapsed('commonElapsedTimer');
+      document.getElementById('start-common-btn').disabled = false;
+      document.getElementById('stop-common-btn').style.display = 'none';
+    }
+    document.getElementById('report-title').textContent = 'Directory report';
+    document.getElementById('report-reference').textContent = '';
+    document.getElementById('report-review').hidden = true;
+    state.commonResults = { findings: [], _outputFile: null };
+    document.getElementById('common-results-card').style.display = 'block';
+    document.getElementById('common-stats-row').style.display = job ? 'grid' : 'none';
+    for (const name of ['found','scanned','elapsed']) {
+      document.getElementById('common-stat-' + name).textContent = '—';
+    }
+    const badge = document.getElementById('dir-badge');
+    badge.textContent = job ? commonScanStatusLabel(job.status) : '—';
+    badge.className = 'module-badge';
+    document.getElementById('common-results-status').textContent = message;
+    document.getElementById('common-findings-tbody').replaceChildren();
+    document.getElementById('common-no-findings-msg').style.display = 'none';
+    document.getElementById('btn-dl-common').disabled = true;
+    if (job) loadCommonDirResults(job.result || {}, job.status);
+    else document.getElementById('common-results-status').focus();
+  });
 };
 
 // ─── Map Interaction & State Domains Panel ─────────────────
@@ -2084,6 +2223,7 @@ window.switchTab = function(tab) {
 // ─── Wrap renderFindingsTable to surface .git findings ────
 const _origRenderFindingsTable = renderFindingsTable;
 window.renderFindingsTable = function(findings) {
+  findings = Array.isArray(findings) ? findings.filter(item => typeof item === 'string') : [];
   _origRenderFindingsTable(findings);
   addGitDumperSendButtons(findings);
   collectGitDumpFindings(findings);
@@ -2382,13 +2522,16 @@ document.addEventListener('DOMContentLoaded', () => {
 // ─── Patch: history item restore for gitdump type ──────────
 const _origLoadHistoryItem2 = window.loadHistoryItem;
 window.loadHistoryItem = function(jobId, type) {
-  if (type !== 'gitdump') { _origLoadHistoryItem2(jobId, type); return; }
+  const version = beginHistorySelection(type);
+  if (type !== 'gitdump') return _origLoadHistoryItem2(jobId, type);
+  document.getElementById('gitdump-results-card').style.display = 'none';
 
   toast('Loading dump results...');
   fetch(`/api/jobs/${jobId}/status`)
     .then(r => r.json())
     .then(job => {
-      if (job.error) { toast('Could not load job', true); return; }
+      if (version !== historyVersion) return;
+      if (job.error || job.id !== jobId || job.type !== type) throw Error();
       switchTab('gitdump');
 
       const result = job.result || {};
@@ -2402,7 +2545,7 @@ window.loadHistoryItem = function(jobId, type) {
 
       document.getElementById('history-panel').classList.remove('open');
     })
-    .catch(e => toast('Failed: ' + e.message, true));
+    .catch(() => version === historyVersion && toast('Could not load report', true));
 };
 
 // ─── Patch: refreshHistory to label gitdump entries properly ──
@@ -2424,7 +2567,7 @@ window.refreshHistory = function() {
           ? `Dump: ${s.status === 'completed' ? 'done' : s.status}`
           : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
         const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
-        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status));
+        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && !s.result_pending && (s.status === 'CANCELLED' || ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status)));
         const canJump    = s.status === 'running';
         const isClickable = canLoad || canJump;
 
@@ -2441,7 +2584,7 @@ window.refreshHistory = function() {
         const itemEl = el('div', { className: itemClass }, [
           el('div', { className: 'history-item-top' }, [
             el('div', { className: 'history-item-type' }, [typeLabel]),
-            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.status.toUpperCase()])
+            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.result_pending ? 'FINALIZING' : s.status.toUpperCase()])
           ]),
           el('div', { className: 'history-item-domain' }, [s.domain]),
           el('div', { className: 'history-item-meta' }, [`${meta} · ${dt}`])
@@ -2947,6 +3090,9 @@ function _startHostscanJob(ip, hostname, protocol, port, acceptUnverified, candM
   document.getElementById('common-terminal-card').style.display = 'block';
   document.getElementById('common-stats-row').style.display = 'grid';
   document.getElementById('common-results-card').style.display = 'none';
+  historyVersion++;
+  SavedResults.selection = null;
+  state.reportJob = null;
   state.commonResults = { findings: [], _outputFile: null };
   const hostscanStatus = document.getElementById('common-results-status');
   if (hostscanStatus) hostscanStatus.textContent = '';
@@ -3008,8 +3154,7 @@ window.stopScan = function(type) {
       .then(r => r.json())
       .then(data => {
         if (data.error) { toast(data.error, true); return; }
-        toast('■ Hostname-aware scan stopped.');
-        resetCommonBtn();
+        toast('Stop requested. Waiting for final results.');
       })
       .catch(e => toast('Stop failed: ' + e.message, true));
     return;
@@ -3018,11 +3163,13 @@ window.stopScan = function(type) {
 };
 
 // ─── Wrap refreshHistory to label hostscan entries ───────
-const _prevRefreshHistoryHs = window.refreshHistory;
+let historyRequest = 0;
 window.refreshHistory = function() {
+  const version = ++historyRequest;
   fetch('/api/sessions')
     .then(r => r.json())
     .then(sessions => {
+      if (version !== historyRequest) return;
       const list = document.getElementById('history-list');
       if (!sessions.length) {
         list.innerHTML = '<div class="history-empty">No scans yet</div>';
@@ -3039,7 +3186,7 @@ window.refreshHistory = function() {
           ? `Paths: ${s.result_summary?.total_findings ?? '—'}`
           : `Findings: ${s.result_summary?.total_findings ?? '—'}`;
         const statusColor = s.status === 'completed' ? 'var(--green)' : s.status === 'failed' ? 'var(--red)' : 'var(--cyan)';
-        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status));
+        const canLoad    = s.status === 'completed' || (['commondir', 'hostscan'].includes(s.type) && !s.result_pending && (s.status === 'CANCELLED' || ['partial', 'stopped', 'TIMED_OUT', 'failed'].includes(s.status)));
         const canJump    = s.status === 'running';
         const isClickable = canLoad || canJump;
 
@@ -3058,7 +3205,7 @@ window.refreshHistory = function() {
         const itemEl = el('div', { className: itemClass }, [
           el('div', { className: 'history-item-top' }, [
             el('div', { className: 'history-item-type' }, [typeLabel]),
-            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.status.toUpperCase()])
+            el('div', { className: 'history-item-status', style: `color:${statusColor}` }, [s.result_pending ? 'FINALIZING' : s.status.toUpperCase()])
           ]),
           el('div', { className: 'history-item-domain' }, [s.domain]),
           el('div', { className: 'history-item-meta' }, [`${meta} · ${dt}`])
@@ -3066,6 +3213,11 @@ window.refreshHistory = function() {
 
         if (isClickable) {
           itemEl.appendChild(el('div', { className: 'history-item-cta' }, [ctaText]));
+          itemEl.tabIndex = 0;
+          itemEl.setAttribute('role', 'button');
+          itemEl.onkeydown = e => {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); itemEl.click(); }
+          };
           itemEl.onclick = () => {
             if (canLoad) loadHistoryItem(s.id, s.type);
             else if (canJump) jumpToRunning(s.id, s.type, s.created_at);
@@ -3075,38 +3227,6 @@ window.refreshHistory = function() {
       });
     })
     .catch(() => {});
-};
-
-// ─── Wrap loadHistoryItem for hostscan ───────────────────
-const _prevLoadHistoryItemHs = window.loadHistoryItem;
-window.loadHistoryItem = function(jobId, type) {
-  if (type !== 'hostscan') { _prevLoadHistoryItemHs(jobId, type); return; }
-
-  toast('Loading hostscan results...');
-  fetch(`/api/jobs/${jobId}/status`)
-    .then(r => r.json())
-    .then(job => {
-      if (job.error) { toast('Could not load job', true); return; }
-      switchTab('dirscan');
-      switchDirSubTab('common');
-
-      const result = job.result || {};
-      const findings = result.findings || [];
-      state.commonResults = { findings, _outputFile: result.output_file };
-
-      document.getElementById('common-stats-row').style.display = 'grid';
-      document.getElementById('common-stat-found').textContent = findings.length;
-      document.getElementById('common-stat-scanned').textContent = '1';
-      document.getElementById('common-stat-elapsed').textContent = '—';
-      document.getElementById('common-terminal-title').textContent =
-        `ffuf — hostscan ${result.protocol}://${result.hostname} (pinned to ${result.ip}:${result.port})`;
-      document.getElementById('dir-badge').textContent = job.status === 'completed' ? 'DONE' : commonScanStatusLabel(job.status);
-      document.getElementById('dir-badge').className = job.status === 'completed' ? 'module-badge module-badge--done' : 'module-badge module-badge--failed';
-      document.getElementById('common-terminal-card').style.display = 'none';
-      loadCommonDirResults(result, job.status);
-      document.getElementById('history-panel').classList.remove('open');
-    })
-    .catch(e => toast('Failed: ' + e.message, true));
 };
 
 // ─── Init ─────────────────────────────────────────────────

@@ -856,6 +856,9 @@ def stream_process_output(job_id, process, max_duration=None, timeout_callback=N
         process.stdout.close()
         process.wait()
 
+TERMINAL_STATES = ("completed", "failed", "partial", "stopped", "CANCELLED", "TIMED_OUT")
+
+
 def new_job(job_type, domain, target_type="domain"):
     """
     Create a new job entry in the in-memory store.
@@ -871,7 +874,8 @@ def new_job(job_type, domain, target_type="domain"):
             return None
 
         if len(jobs) >= MAX_JOB_RETENTION:
-            removable = [jid for jid, j in jobs.items() if j["status"] in ("completed", "failed", "partial", "stopped")]
+            removable = [jid for jid, j in jobs.items() if j["status"] in TERMINAL_STATES
+                         and not j.get("cleanup_pending") and not j.get("result_pending")]
             removable.sort(key=lambda jid: jobs[jid]["created_at"])
             to_remove = len(jobs) - MAX_JOB_RETENTION + 1
             for jid in removable[:to_remove]:
@@ -908,8 +912,17 @@ def set_job_status(job_id, status, result=None):
                 if result:
                     jobs[job_id]["result"].update(result)
                 return
-            jobs[job_id]["status"] = status
-            jobs[job_id]["finished_at"] = datetime.now().isoformat()
+            job = jobs[job_id]
+            if job.get("result_pending"):
+                if status not in TERMINAL_STATES:
+                    return
+                job["result_pending"] = False
+                status = "stopped"
+            job["status"] = status
+            if status in TERMINAL_STATES:
+                job["finished_at"] = job.get("finished_at") or datetime.now().isoformat()
+            else:
+                job["finished_at"] = None
             if jobs[job_id].get("type") in ("nmap", "nuclei") and status in ("completed", "failed", "partial", "CANCELLED", "TIMED_OUT"):
                 jobs[job_id]["cleanup_pending"] = False
             if result:
@@ -1261,7 +1274,7 @@ def _recover_top_level_ffuf_results(raw_payload):
         position += 1
 
 
-def _parse_ffuf_json_file(path):
+def _parse_ffuf_json_file(path, report=None):
     """Parse FFUF JSON, retaining only complete top-level result objects."""
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         return [], "missing or empty FFUF JSON output"
@@ -1286,16 +1299,43 @@ def _parse_ffuf_json_file(path):
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
         return [], "FFUF JSON output has no results array"
     findings = []
+    # Legacy parser callers expect zero defaults. Saved reports retain unknowns.
+    def measurement(value):
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+            value = int(value)
+        if type(value) is int and 0 <= value <= 2**53 - 1:
+            return value
+        return None if report is not None else 0
+
     for row in payload["results"]:
-        if not isinstance(row, dict) or not row.get("url") or row.get("status") is None:
+        if (not isinstance(row, dict) or not isinstance(row.get("url"), str)
+                or not row["url"].strip() or not re.fullmatch(r"[0-9]{1,3}", str(row.get("status")))):
+            if report is not None:
+                report["malformed"] = report.get("malformed", 0) + 1
             continue
-        findings.append({
-            "code": str(row.get("status")), "url": row["url"],
-            "length": row.get("length", 0), "words": row.get("words", 0),
-            "lines": row.get("lines", 0), "content_type": row.get("content-type", ""),
-            "redirect": row.get("redirectlocation", ""), "host": row.get("host", ""),
-        })
+        finding = {"code": str(row["status"]), "url": row["url"]}
+        for key in ("length", "words", "lines"):
+            finding[key] = measurement(row.get(key))
+        for key, source in (("content_type", "content-type"), ("redirect", "redirectlocation"), ("host", "host")):
+            finding[key] = row[source] if isinstance(row.get(source), str) else ""
+        findings.append(finding)
+    if report and report.get("malformed") and not parse_error:
+        parse_error = "invalid result records"
     return findings, parse_error
+
+
+def _save_text_report(path, findings, include_redirect=False):
+    if not findings:
+        return None
+    try:
+        with open(path, "x", encoding="utf-8") as output:
+            for row in findings:
+                suffix = " -> " + row["redirect"] if include_redirect and row["redirect"] else ""
+                output.write(f"{row['code']} {row['url']}{suffix}\n")
+        return path
+    except (OSError, UnicodeError):
+        # Structured findings remain usable even if the optional file failed.
+        return None
 
 
 def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordlist_profiles=None):
@@ -1360,11 +1400,9 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordl
         except Exception:
             pass
 
-        findings, parse_error = _parse_ffuf_json_file(output_json)
-        if findings:
-            with open(output_file, "w", encoding="utf-8") as text_out:
-                for finding in findings:
-                    text_out.write(f"{finding['code']} {finding['url']}\n")
+        report = {}
+        findings, parse_error = _parse_ffuf_json_file(output_json, report)
+        output_file = _save_text_report(output_file, findings)
         with jobs_lock:
             final_job_status = jobs.get(job_id, {}).get("status")
 
@@ -1372,6 +1410,7 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordl
             "domain": domain,
             "scan_dir": scan_dir,
             "output_file": output_file,
+            **report,
             "output_json": output_json if os.path.isfile(output_json) else None,
             "findings": findings,
             "total_findings": len(findings),
@@ -2828,7 +2867,12 @@ def _nuclei_findings_from_jsonl(path, category):
                 continue
             try:
                 row = json.loads(line)
-                info = row.get("info") or {}
+                if (not isinstance(row, dict) or not isinstance(row.get("template-id", ""), str)
+                        or not isinstance(row.get("info", {}), dict)
+                        or not isinstance(row.get("info", {}).get("classification", {}), dict)):
+                    malformed += 1
+                    continue
+                info = row.get("info", {})
                 extracted = row.get("extracted-results") or row.get("extracted_results") or []
                 if not isinstance(extracted, list):
                     extracted = [extracted]
@@ -3857,6 +3901,17 @@ def start_dir_scan():
     return jsonify({"job_id": job_id, "domain": domain})
 
 
+def _report_metadata(job):
+    if job["type"] not in ("commondir", "hostscan"):
+        return {}
+    result = job.get("result", {})
+    path = result.get("output_file")
+    pending = bool(job.get("result_pending"))
+    available = (not pending and job["status"] in TERMINAL_STATES and result.get("findings")
+                 and isinstance(path, str) and is_safe_path(RESULTS_DIR, path) and os.path.isfile(path))
+    return {"report_available": bool(available), "result_pending": pending}
+
+
 @app.route("/api/jobs/<job_id>/stream")
 def stream_job(job_id):
     """SSE endpoint — streams job output lines to the browser."""
@@ -3879,10 +3934,14 @@ def stream_job(job_id):
                     yield f"data: {payload}\n\n"
                     sent_index += 1
 
-                if status in ("completed", "failed", "partial", "stopped", "CANCELLED", "TIMED_OUT") and not job.get("cleanup_pending", False):
+                if status in TERMINAL_STATES and not job.get("cleanup_pending") and not job.get("result_pending"):
                     # Send final status event
                     final = json.dumps({
                         "done": True,
+                        "id": job_id,
+                        "created_at": job["created_at"],
+                        "finished_at": job["finished_at"],
+                        **_report_metadata(job),
                         "status": status,
                         "result": job.get("result", {}),
                     })
@@ -3895,10 +3954,27 @@ def stream_job(job_id):
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.get("/api/jobs/<job_id>/report-access")
+def report_access(job_id):
+    """Recheck authenticated report availability before local serialization."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job or job["type"] not in ("commondir", "hostscan"):
+            return jsonify(error="Report unavailable"), 404
+        if (job.get("result_pending") or job["status"] not in TERMINAL_STATES
+                or not isinstance(job.get("result", {}).get("findings"), list)):
+            return jsonify(error="Report unavailable"), 409
+        response = jsonify(id=job_id, status=job["status"])
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
 @app.route("/api/jobs/<job_id>/status")
 def job_status(job_id):
     with jobs_lock:
-        job = jobs.get(job_id)
+        current = jobs.get(job_id)
+        # Capture status, pending state and result together before checking disk.
+        job = dict(current, result=current.get("result", {}).copy()) if current else None
     if not job:
         return jsonify({"error": "not found"}), 404
     # Return safe subset
@@ -3911,6 +3987,7 @@ def job_status(job_id):
         "finished_at": job["finished_at"],
         "result": job.get("result", {}),
         "line_count": len(job["output_lines"]),
+        **_report_metadata(job),
     })
 
 
@@ -3931,7 +4008,8 @@ def stop_job(job_id):
         is_managed_assessment = job.get("type") in ("nmap", "nuclei")
         is_nmap = job.get("type") == "nmap"
         job["status"] = "CANCELLED" if is_managed_assessment else "stopped"
-        job["finished_at"] = datetime.now().isoformat()
+        job["result_pending"] = job.get("type") in ("commondir", "hostscan")
+        job["finished_at"] = None if job["result_pending"] else datetime.now().isoformat()
         if is_managed_assessment:
             job["cancellation_requested_at"] = datetime.now().isoformat()
             job["cleanup_pending"] = bool(pid)
@@ -3956,7 +4034,8 @@ def stop_job(job_id):
                 except Exception:
                     pass
 
-    return jsonify({"ok": True, "job_id": job_id, "status": "CANCELLED" if is_managed_assessment else "stopped"})
+    return jsonify({"ok": True, "job_id": job_id, "status": "CANCELLED" if is_managed_assessment else "stopped",
+                    "result_pending": job["result_pending"]})
 
 
 @app.route("/api/sessions")
@@ -3973,6 +4052,7 @@ def list_sessions():
                 "status": job["status"],
                 "created_at": job["created_at"],
                 "finished_at": job["finished_at"],
+                "result_pending": bool(job.get("result_pending")),
                 "result_summary": {
                     "alive_count": job.get("result", {}).get("alive_count"),
                     "total_findings": job.get("result", {}).get("total_findings"),
@@ -4428,7 +4508,7 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
     append_line(job_id, f"[*] Wordlist       : {wordlist_path}")
     append_line(job_id, "------------------------------------------------")
 
-    scan_id = f"hostscan_{sanitize_label(ip)}_{sanitize_label(hostname)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    scan_id = f"hostscan_{sanitize_label(ip)}_{sanitize_label(hostname)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id}"
     scan_dir = os.path.join(RESULTS_DIR, scan_id)
     if not is_safe_path(RESULTS_DIR, scan_dir):
         append_line(job_id, "[ERROR] Path traversal detected.")
@@ -4468,9 +4548,11 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
 
         # ── 3. Check for job cancellation ─────────────────────────────────
         with jobs_lock:
-            if jobs.get(job_id, {}).get("status") == "stopped":
-                append_line(job_id, "[!] Scan stopped before FFUF launch.")
-                return
+            stopped = jobs.get(job_id, {}).get("status") == "stopped"
+        if stopped:
+            append_line(job_id, "[!] Scan stopped before FFUF launch.")
+            set_job_status(job_id, "stopped")
+            return
 
         # ── 4. Launch FFUF ────────────────────────────────────────────────
         cores = effective_cpu_count()
@@ -4509,25 +4591,11 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
 
         # ── 5. Stream terminal diagnostics only; parse JSON after exit ───
         findings = []
-        seen_urls = set()
         timeout_triggered = [False]
 
-        def _record_finding(status, url, length=0, words=0, lines=0, ctype="", redirect="", host=""):
-            nonlocal findings
-            if not url or url in seen_urls:
-                return
-            seen_urls.add(url)
-            status_str = str(status)
-            finding_obj = {
-                "code": status_str,
-                "url": url,
-                "length": int(length) if str(length).isdigit() else 0,
-                "words": int(words) if str(words).isdigit() else 0,
-                "lines": int(lines) if str(lines).isdigit() else 0,
-                "content_type": ctype or "",
-                "redirect": redirect or "",
-                "host": host or hostname,
-            }
+        def _record_finding(finding_obj):
+            status_str, url, redirect = finding_obj["code"], finding_obj["url"], finding_obj["redirect"]
+            finding_obj["host"] = finding_obj["host"] or hostname
             findings.append(finding_obj)
 
             # Terminal log
@@ -4536,16 +4604,6 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
                 extra_parts.append(f"Redirect: {redirect}")
             extra_info = f" ({', '.join(extra_parts)})"
             append_line(job_id, f"[FOUND] [{status_str}] {url}{extra_info}")
-
-            # Append to text output file
-            try:
-                with open(output_file, "a") as outf:
-                    if redirect:
-                        outf.write(f"{status_str} {url} -> {redirect}\n")
-                    else:
-                        outf.write(f"{status_str} {url}\n")
-            except Exception:
-                pass
 
         def _timeout_handler():
             timeout_triggered[0] = True
@@ -4585,9 +4643,11 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
             process.wait()
 
         # ── 5b. Authoritative check from output_json ──────────────────────
-        parsed_findings, parse_error = _parse_ffuf_json_file(output_json)
+        report = {}
+        parsed_findings, parse_error = _parse_ffuf_json_file(output_json, report)
         for finding in parsed_findings:
-            _record_finding(finding["code"], finding["url"], finding.get("length", 0), finding.get("words", 0), finding.get("lines", 0), finding.get("content_type", ""), finding.get("redirect", ""), finding.get("host") or hostname)
+            _record_finding(finding)
+        output_file = _save_text_report(output_file, findings, include_redirect=True)
 
         # ── 6. Final result ───────────────────────────────────────────────
         result = {
@@ -4598,6 +4658,7 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
             "domain": hostname,
             "scan_dir": scan_dir,
             "output_file": output_file,
+            **report,
             "output_json": output_json if os.path.exists(output_json) else None,
             "findings": findings,
             "total_findings": len(findings),

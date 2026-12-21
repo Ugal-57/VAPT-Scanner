@@ -701,3 +701,23 @@ body {
 .nuclei-template-row { padding:.55rem .7rem; margin:.3rem 0; border:1px solid rgba(0,255,157,.16); border-radius:6px; font-size:.78rem; }
 .nuclei-template-row .btn-secondary { margin-left:.45rem; padding:.25rem .55rem; font-size:.7rem; }
 .nuclei-template-row .btn-secondary:disabled { color: var(--text-dim); border-style: dashed; background: transparent; cursor: not-allowed; }
+
+/* Saved directory reports keep wide columns inside the card. */
+#common-results-card, #common-results-card .results-header > div { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+#common-findings-container { overflow:auto; max-width:100%; }
+#common-findings-table { min-width:1050px; }
+#common-findings-table th { white-space:nowrap; }
+#common-findings-table td { max-width:18rem; overflow-wrap:anywhere; }
+#common-findings-table td.host { min-width:12rem; }
+#common-results-card :focus-visible { outline:2px solid var(--cyan); outline-offset:-2px; }
+#common-results-card button:disabled { opacity:.55; cursor:not-allowed; }
+.report-controls { display:flex; gap:.6rem; flex-wrap:wrap; align-items:center; margin:.8rem 0; font-size:.8rem; color:var(--text-secondary); }
+.report-controls label { max-width:100%; }
+.report-controls :is(select,input) { color:inherit; background:var(--bg-card,#101822); padding:.45rem; max-width:100%; border:1px solid var(--border); border-radius:5px; }
+#common-results-card { scroll-margin-top:10rem; }
+.history-panel:not(.open) { visibility:hidden; }
+.history-item:focus-visible { outline:2px solid var(--cyan); }
+@media (max-width:1100px) {
+  .nav-tabs { min-width:0; max-width:100%; overflow-x:auto; }
+  .nav-tab { flex-shrink:0; }
+}
