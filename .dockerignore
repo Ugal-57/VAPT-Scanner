@@ -23,3 +23,37 @@ screenshots/
 
 # Ignore Docker Compose overrides
 docker-compose.override.yml
+
+# Keep private files out of COPY at any depth
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+**/secrets
+**/credentials
+**/pcaps
+**/artifacts
+**/data
+**/results
+**/reports
+**/logs
+**/uploads
+**/screenshots
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.db-*
+**/*.sqlite-*
+**/*.sqlite3-*
+**/*.log
+**/*.log.*
+**/*.pcap
+**/*.pcapng
+**/*.tmp
+**/.venv
+**/.pytest_cache
+**/.git
+**/__pycache__
+**/*.pyc
+**/docker-compose.override.yml

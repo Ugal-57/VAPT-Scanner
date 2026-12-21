@@ -66,3 +66,15 @@ artifacts/
 # Build artifacts
 build/
 dist/
+
+# Local databases, SQLite sidecars and private diagnostics
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.log.*
+*.pcap
+*.pcapng
+*.tmp

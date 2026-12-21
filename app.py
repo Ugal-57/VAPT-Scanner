@@ -42,14 +42,17 @@ try:
 except ImportError:  # Docker installs PyYAML; keep the app importable for old local installs.
     yaml = None
 
+from privacy_log import event_logger, log_event, protect_framework_logs
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
-logger = logging.getLogger(__name__)
+logger = event_logger()
 
 app = Flask(__name__)
+protect_framework_logs(app, logger)
 
 cors_origins_env = os.environ.get("CORS_ORIGINS", "")
 cors_origins = [o.strip() for o in cors_origins_env.split(",")] if cors_origins_env else []
@@ -68,24 +71,24 @@ def require_api_token():
 
     expected_token = os.environ.get("SCANNER_API_TOKEN")
     if not expected_token:
-        print("[!] Server misconfigured: SCANNER_API_TOKEN environment variable is not set.")
+        log_event(logger, logging.ERROR, "configuration_error")
         return jsonify({"error": "Server is misconfigured (missing API token)"}), 500
         
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Bearer "):
-        print("[!] Authentication failed (missing token)")
+        log_event(logger, logging.WARNING, "authorization_rejected")
         return jsonify({"error": "Unauthorized"}), 401
         
     provided_token = auth_header[7:].strip()
     
     # Constant-time comparison
     if not hmac.compare_digest(provided_token.encode('utf-8'), expected_token.encode('utf-8')):
-        print("[!] Authentication failed (invalid token)")
+        log_event(logger, logging.WARNING, "authorization_rejected")
         return jsonify({"error": "Unauthorized"}), 401
 
 # --- Graceful Shutdown ---
 def sigterm_handler(signum, frame):
-    print("[*] Caught SIGTERM, shutting down gracefully...")
+    log_event(logger, logging.INFO, "application_stop")
     # Add any cleanup logic here
     sys.exit(0)
 
@@ -982,7 +985,7 @@ def run_subdomain_script(job_id, domain):
             set_job_status(job_id, "failed", result)
 
     except Exception as e:
-        logger.warning("Server error in job %s (subdomain scan): %s", job_id, str(e))
+        log_event(logger, logging.WARNING, "job_error", job_id)
         append_line(job_id, "[ERROR] Scan operation failed. Check server logs for details.")
         set_job_status(job_id, "failed")
 
@@ -1052,7 +1055,7 @@ def run_dirscan_script(job_id, alive_file, domain, target_url=None):
             set_job_status(job_id, "failed", result)
 
     except Exception as e:
-        logger.warning("Server error in job %s (dirscan): %s", job_id, str(e))
+        log_event(logger, logging.WARNING, "job_error", job_id)
         append_line(job_id, "[ERROR] Scan operation failed. Check server logs for details.")
         set_job_status(job_id, "failed")
 
@@ -1142,7 +1145,7 @@ def run_gitdump_job(job_id, base_url, label):
     try:
         os.makedirs(GITDUMP_OUTPUT_DIR, exist_ok=True)
     except Exception as e:
-        logger.warning("Server error in job %s (gitdump - mkdir): %s", job_id, str(e))
+        log_event(logger, logging.WARNING, "directory_creation_error", job_id)
         append_line(job_id, "[ERROR] Scan operation failed. Check server logs for details.")
         set_job_status(job_id, "failed")
         return
@@ -1187,7 +1190,7 @@ def run_gitdump_job(job_id, base_url, label):
             set_job_status(job_id, "failed", result)
 
     except Exception as e:
-        logger.warning("Server error in job %s (gitdump - run): %s", job_id, str(e))
+        log_event(logger, logging.WARNING, "job_error", job_id)
         append_line(job_id, "[ERROR] Scan operation failed. Check server logs for details.")
         set_job_status(job_id, "failed")
 
@@ -1438,7 +1441,7 @@ def run_common_dirscan_script(job_id, target_url, domain, alive_file=None, wordl
             set_job_status(job_id, "failed", result)
 
     except Exception as e:
-        logger.warning("Server error in job %s (common dirscan): %s", job_id, str(e))
+        log_event(logger, logging.WARNING, "job_error", job_id)
         append_line(job_id, "[ERROR] Scan operation failed. Check server logs for details.")
         set_job_status(job_id, "failed")
 
@@ -2285,7 +2288,7 @@ def run_nmap_job(job_id, target_ip, scan_profile, nse_profile, ports, custom_scr
             append_line(job_id, "Nmap scan timed out.")
             set_job_status(job_id, "TIMED_OUT")
         else:
-            logger.warning("Server error in job %s (nmap): %s", job_id, str(exc))
+            log_event(logger, logging.WARNING, "job_error", job_id)
             append_line(job_id, "[ERROR] Nmap scan operation failed. Check server logs for details.")
             set_job_status(job_id, "failed")
 
@@ -3417,7 +3420,7 @@ def run_nuclei_job(job_id, targets, profile, options, target_mappings=None):
                     if target_mappings[0]["scheme"] == "https":
                         stage_options["sni"] = target_mappings[0]["discovered_hostname"]
             command = _nuclei_command(target_file, [x["path"] for x in chosen], output_file, stage_options)
-            logger.info("Nuclei job=%s targets=%s profile=%s category=%s templates=%s", job_id, targets, profile, category, [x["id"] for x in chosen])
+            log_event(logger, logging.INFO, "job_configuration", job_id)
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True)
             _register_nuclei_process(job_id, process, "nuclei_scan")
             stage_deadline = min(deadline, time.monotonic() + (profile_config.get("web_stage_timeout", NUCLEI_STAGE_TIMEOUT) if category == "web" else NUCLEI_STAGE_TIMEOUT))
@@ -3490,7 +3493,7 @@ def run_nuclei_job(job_id, targets, profile, options, target_mappings=None):
         append_line(job_id, "[TIMED_OUT] Nuclei application timeout exceeded.")
         set_job_status(job_id, "TIMED_OUT", result)
     except Exception as exc:
-        logger.exception("Nuclei job=%s failed", job_id)
+        log_event(logger, logging.ERROR, "job_failure", job_id)
         with jobs_lock:
             cancelled = jobs.get(job_id, {}).get("status") == "CANCELLED"
         if cancelled:
@@ -3505,7 +3508,7 @@ def run_nuclei_job(job_id, targets, profile, options, target_mappings=None):
                 virtual_proxy.stop()
                 append_line(job_id, "[*] Virtual-host proxy stopped.")
             except Exception as exc:
-                logger.warning("Failed to stop virtual-host proxy for job %s: %s", job_id, exc)
+                log_event(logger, logging.WARNING, "proxy_cleanup_error", job_id)
 
 
 def _nuclei_options(data):
@@ -3575,7 +3578,7 @@ def _template_endpoint(view):
             return jsonify(error="Check the request format and size."), exc.code
         except Exception:
             # Final API boundary. Never log exception arguments or administrative input.
-            logger.error("Configuration operation failed in %s", view.__name__)
+            log_event(logger, logging.ERROR, "configuration_error")
             return jsonify(error="Configuration operation failed. Retry or contact an administrator."), 500
     return guarded
 
@@ -3841,7 +3844,7 @@ def nuclei_update_templates():
             raise
         if os.path.exists(backup): shutil.rmtree(backup)
         _nuclei_inventory_cache["items"] = []
-        logger.info("Nuclei official templates updated")
+        log_event(logger, logging.INFO, "templates_updated")
         return jsonify({"ok": True, "revision": _public_label(NUCLEI_TEMPLATES_REF), "updated_at": datetime.now().isoformat()})
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return jsonify({"error": "Template update failed. Retry later."}), 502
@@ -4301,7 +4304,7 @@ def get_ip_discovery_results(ip):
             data = json.load(f)
         return jsonify(data)
     except Exception as e:
-        logger.warning("Failed to read discovery results for %s: %s", bare_ip, e)
+        log_event(logger, logging.WARNING, "report_read_error")
         return jsonify({"error": "Failed to read results file"}), 500
 
 
@@ -4688,7 +4691,7 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
             set_job_status(job_id, "failed", result)
 
     except Exception as exc:
-        logger.warning("Server error in job %s (hostscan): %s", job_id, str(exc))
+        log_event(logger, logging.WARNING, "job_error", job_id)
         append_line(job_id, "[ERROR] Scan operation failed. Check server logs for details.")
         set_job_status(job_id, "failed")
 
@@ -4699,7 +4702,7 @@ def run_hostscan_job(job_id: str, ip: str, hostname: str,
                 proxy.stop()
                 append_line(job_id, "[*] IP-pinning proxy stopped.")
             except Exception as exc:
-                logger.warning("Failed to stop proxy for job %s: %s", job_id, exc)
+                log_event(logger, logging.WARNING, "proxy_cleanup_error", job_id)
 
 @app.route("/api/ip/hostscan", methods=["POST"])
 def start_hostscan():
@@ -4808,5 +4811,5 @@ def start_hostscan():
 if __name__ == "__main__":
     port = int(os.environ.get("FLASK_PORT", 5000))
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
-    print(f"[*] VAPT Web App Docker Edition starting on http://0.0.0.0:{port} (debug={debug_mode})")
+    log_event(logger, logging.INFO, "application_start")
     app.run(host="0.0.0.0", port=port, debug=debug_mode, threaded=True)
