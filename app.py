@@ -86,6 +86,9 @@ def require_api_token():
         log_event(logger, logging.WARNING, "authorization_rejected")
         return jsonify({"error": "Unauthorized"}), 401
 
+from reporting import reporting
+app.register_blueprint(reporting)
+
 # --- Graceful Shutdown ---
 def sigterm_handler(signum, frame):
     log_event(logger, logging.INFO, "application_stop")

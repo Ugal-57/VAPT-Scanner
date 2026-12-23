@@ -14,7 +14,7 @@ repair_application_ownership() {
     # and tool configuration directories are repaired. No arbitrary host path
     # is recursively chowned.
     local paths=(
-        /app/results /app/reports /app/logs /app/uploads /app/screenshots
+        /app/results /app/reports /app/logs /app/uploads /app/screenshots /app/data/history
         /app/wordlists /app/nuclei-data
         /home/scanner/.config/subfinder /home/scanner/.config/uncover
         /home/scanner/.config/nuclei /home/scanner/.config/ffuf
@@ -24,6 +24,7 @@ repair_application_ownership() {
         mkdir -p "$path"
         chown -R scanner:scanner "$path"
     done
+    chmod 700 /app/data/history
 }
 
 # Docker starts this entrypoint as root only long enough to repair known

@@ -68,6 +68,7 @@ services:
     volumes:
       - ./data/results:/app/results
       - ./data/reports:/app/reports
+      - ./data/history:/app/data/history
       - ./data/logs:/app/logs
       - ./data/uploads:/app/uploads
       - ./data/screenshots:/app/screenshots

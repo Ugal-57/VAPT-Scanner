@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/style.css" />
+  <link rel="stylesheet" href="/static/css/history.css">
 </head>
 <body>
 
@@ -40,6 +41,7 @@
       <button class="nav-tab" id="tab-gitdump" onclick="switchTab('gitdump')">
         <span class="tab-icon">⎋</span> Git-Dumper
       </button>
+      <button class="nav-tab" id="tab-history" onclick="switchTab('history')">Results &amp; Findings</button>
     </div>
     <div class="nav-status">
       <span class="status-dot" id="server-dot"></span>
@@ -49,6 +51,7 @@
 
   <!-- ── MAIN CONTENT ── -->
   <main class="main-content">
+    <section class="module hidden" id="module-history"></section>
 
     <!-- ══════════════════════════════════ -->
     <!--  MODULE 1 — SUBDOMAIN FINDER       -->
@@ -1050,5 +1053,6 @@
   <script src="/static/js/state_domains.js"></script>
   <script src="/static/js/saved-results.js"></script>
   <script src="/static/js/app.js"></script>
+  <script src="/static/js/history.js"></script>
 </body>
 </html>
