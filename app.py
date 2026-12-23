@@ -88,6 +88,8 @@ def require_api_token():
 
 from reporting import reporting
 app.register_blueprint(reporting)
+from asset_view import asset_view, save_snapshot
+app.register_blueprint(asset_view)
 
 # --- Graceful Shutdown ---
 def sigterm_handler(signum, frame):
@@ -102,6 +104,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 os.makedirs(RESULTS_DIR, exist_ok=True)
+app.config["ASSET_VIEW_DIR"] = os.path.join(RESULTS_DIR, "asset_view")
 
 # Directory Scanner wordlists are registry-managed.  Profile paths are always
 # relative to this root; browser/API callers never provide filesystem paths.
@@ -933,6 +936,11 @@ def set_job_status(job_id, status, result=None):
                 jobs[job_id]["cleanup_pending"] = False
             if result:
                 jobs[job_id]["result"].update(result)
+            try:
+                with app.app_context():
+                    save_snapshot(jobs[job_id])
+            except Exception:
+                log_event(logger, logging.WARNING, "asset_snapshot_failed")
 
 
 def run_subdomain_script(job_id, domain):

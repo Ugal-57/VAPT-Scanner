@@ -7,7 +7,7 @@ _EVENTS = frozenset({
     "job_error", "directory_creation_error", "job_configuration",
     "job_failure", "proxy_cleanup_error", "configuration_error",
     "authorization_rejected", "application_start", "application_stop",
-    "templates_updated", "report_read_error",
+    "templates_updated", "report_read_error", "asset_snapshot_failed",
 })
 
 

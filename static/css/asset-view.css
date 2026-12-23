@@ -1,0 +1,11 @@
+.asset-view .av-bar,.asset-view .av-cards,.asset-view .av-charts{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0;align-items:center}
+.asset-view button,.asset-view select,.asset-view input{background:#11161c;color:#e6edf3;border:1px solid #1d4a38;border-radius:8px;padding:8px 12px}
+.asset-view .av-cards button{flex:1 1 140px;display:flex;flex-direction:column;text-align:left}
+.asset-view .av-cards strong{font-size:1.4rem;color:#00ff9d}
+.asset-view button.active{border-color:#00ff9d}
+.asset-view .av-chart{flex:1 1 260px;border:1px solid #1d4a38;border-radius:12px;padding:12px}
+.asset-view .av-chart button{display:grid;grid-template-columns:90px 1fr 36px;gap:8px;width:100%;border:0}
+.asset-view .av-chart span i{display:block;height:6px;background:#00ff9d;border-radius:3px}
+.asset-view .av-table{overflow-x:auto}
+.asset-view table{width:100%;border-collapse:collapse}
+.asset-view th,.asset-view td{padding:8px;border-bottom:1px solid #1d2a33;text-align:left;word-break:break-word}
