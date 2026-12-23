@@ -127,4 +127,5 @@ def summary(asset):
                 seen.add(key)
                 rows.append({**row, "host": scan["asset"]})
     return jsonify({"asset": asset, "rows": rows,
-                    "scans": [{k: s.get(k) for k in ("type", "asset", "status", "finished_at", "available")} for s in scans]})
+                    "scans": [{**{k: s.get(k) for k in ("type", "asset", "status", "finished_at", "available")},
+                               "results": len(s["rows"])} for s in scans]})
