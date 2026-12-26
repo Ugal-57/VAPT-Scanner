@@ -1,5 +1,6 @@
 """Read-only per-asset view of results the scanners have already produced."""
 import json, os, re
+import tempfile
 from urllib.parse import urlsplit, urlunsplit
 from flask import Blueprint, current_app, jsonify
 
@@ -33,7 +34,7 @@ def host_of(value):
 def _lines(path):
     if not path or not os.path.isfile(path):
         return None
-    with open(path, errors="replace") as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         return [line.strip() for line in f if line.strip()]
 
 
@@ -90,19 +91,53 @@ def save_snapshot(job):
     record = {"id": job["id"], "type": job["type"], "asset": host_of(target), "status": job["status"],
               "finished_at": job.get("finished_at"), "available": available, "rows": rows}
     path = os.path.join(_dir(), job["id"] + ".json")
-    with open(path + ".tmp", "w") as f:
-        json.dump(record, f)
-    os.replace(path + ".tmp", path)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                         delete=False) as f:
+            temp_path = f.name
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _records():
-    for name in os.listdir(_dir()):
-        if name.endswith(".json"):
-            try:
-                with open(os.path.join(_dir(), name)) as f:
-                    yield json.load(f)
-            except (OSError, ValueError):
-                continue
+    directory = _dir()
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8") as f:
+                record = json.load(f)
+        except (FileNotFoundError, ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("asset"), str):
+            continue
+        rows = record.get("rows")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) and
+                all(isinstance(row.get(k, ""), str) for k in ("item", "section", "detail", "level"))
+                and "item" in row and "section" in row for row in rows):
+            continue
+        if record.get("finished_at") is not None and not isinstance(record["finished_at"], str):
+            continue
+        record["rows"] = [{k: row.get(k, "") for k in ("item", "section", "detail", "level")}
+                          for row in rows]
+        for row in record["rows"]:
+            if row["section"] == "Findings":
+                level = row["level"].lower()
+                if level == "informational":
+                    level = "info"
+                row["level"] = level if level in {"critical", "high", "medium", "low", "info"} else "unknown"
+        yield record
+
+
+@asset_view.errorhandler(OSError)
+def unavailable(_):
+    return jsonify(error="Storage unavailable"), 503
 
 
 @asset_view.route("/api/assets")

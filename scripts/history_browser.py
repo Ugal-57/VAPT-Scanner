@@ -1,5 +1,8 @@
 """Run from repository root with PYTHONPATH=. and local Chromium + Playwright."""
 import os
+import csv
+import json
+import re
 
 import subprocess
 import tempfile
@@ -9,8 +12,8 @@ from time import perf_counter
 from playwright.sync_api import sync_playwright
 from test_reporting import app, ingest
 
-OUT = Path("docs/history")
-OUT.mkdir(exist_ok=True)
+OUT = Path(os.environ.get("HISTORY_BROWSER_OUTPUT", "docs/history"))
+OUT.mkdir(parents=True, exist_ok=True)
 
 
 def fixture(index, size):
@@ -33,6 +36,12 @@ def fixture(index, size):
 
 with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     os.environ.update(HISTORY_DB=tmp+"/records.sqlite", SCANNER_API_TOKEN="fictional-token")
+    app.config["ASSET_VIEW_DIR"] = tmp + "/assets"
+    from asset_view import save_snapshot
+    with app.app_context():
+        save_snapshot(dict(id="demo", type="nuclei", domain="demo.test", status="completed",
+                           result={"findings": [{"name": "<example> Ω", "severity": "low"},
+                                                {"name": "password=private-marker", "severity": "HIGH"}]}))
     client = app.test_client()
     browser = pw.chromium.launch(executable_path="/usr/bin/chromium",
                                  args=["--disable-background-networking"])
@@ -47,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     def route(r):
         req = r.request
         path = req.url.removeprefix("http://localhost")
-        if path.startswith("/api/history"):
+        if path.startswith(("/api/history", "/api/assets")):
             if fail:
                 return r.fulfill(status=503)
             response = client.open(path, headers={"Authorization": req.headers.get("authorization", ""),
@@ -72,6 +81,23 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     page.click("#tab-history")
     page.wait_for_selector("#reloadRecords")
     capture("empty", "#module-history")
+    asset = loc(".asset-view")
+    asset.locator(".av-table").first.wait_for()
+    assert asset.locator(".av-cards button").count() == 6
+    assert "<example> Ω" in asset.inner_text() and not asset.locator("example").count()
+    asset.get_by_text("Refresh", exact=True).click()
+    asset.locator(".av-table").first.wait_for()
+    assert asset.locator(".av-donut").count() == 1
+    for fmt in ("json", "csv"):
+        with page.expect_download() as event:
+            asset.get_by_text(fmt.upper(), exact=True).click()
+        download = event.value
+        assert download.suggested_filename == "asset-results." + fmt
+        content = download.path().read_text(encoding="utf-8")
+        assert "private-marker" not in content
+        rows = json.loads(content) if fmt == "json" else list(csv.DictReader(content.splitlines()))
+        assert {row["item"] for row in rows} == {"<example> Ω", "[redacted]"}
+    assert asset.locator(".av-legend button").count() == 2
     fail = True
     page.click("#reloadRecords")
     capture("error", "#module-history [role=alert]")
@@ -168,6 +194,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         sample.pdf(path=path, prefer_css_page_size=True, print_background=True)
         content = subprocess.check_output(["pdftotext", str(path), "-"]).decode()
         assert kind in content and "Conclusion" in content and "Page 2 of" in content
+        assert re.search(r"Generated \(UTC\) \d{4}-\d{2}-\d{2}", content)
         assert "neverprint" not in content
         print(kind, content.count(chr(12)), "pages")
         sample.close()
@@ -180,6 +207,11 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     page.wait_for_selector("#hrTable tbody")
     print("10067 reload ms", round(1000*(perf_counter()-start)))
     assert loc("#hrTable tbody tr").count() == 25
+    page.click("#pdfTools form button")
+    assert "500 entries" in loc("#pdfTools [role=alert]").inner_text()
+    page.fill("#hrFilters [name=q]", "absent fixture title")
+    page.click("#pdfTools form button")
+    assert "No matching assessments" in loc("#pdfTools [role=alert]").inner_text()
     print("filter ms", page.evaluate("""()=>{const start=performance.now();
         const q=document.querySelector('#hrFilters [name=q]');q.value='retention';
         q.dispatchEvent(new Event('input',{bubbles:true}));return performance.now()-start}"""))
@@ -190,6 +222,12 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     page.wait_for_selector("#hrCharts svg")
     assert "Undated" in loc("#hrCharts").inner_text()
     assert "Earlier dates" in loc("#hrCharts").inner_text()
+    for _ in range(3):
+        page.click("#tab-subdomain")
+        asset.wait_for(state="hidden")
+        page.click("#tab-history")
+        asset.locator(".av-donut").wait_for()
+        assert asset.count() == 1 and asset.locator(".av-cards button").count() == 6
     print("JS errors", errors)
     assert not errors
     browser.close()

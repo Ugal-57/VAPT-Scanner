@@ -26,18 +26,24 @@
     if (!res.ok) throw Error(res.status);
     return res.json();
   }
-  async function loadAssets() {
+  let requestId = 0;
+  async function loadAssets(refresh = true) {
+    const id = ++requestId;
+    data = null;
+    body.replaceChildren(el('p', 'Loading stored results…'));
     try {
+      if (refresh === false) { await load(id); return; }
       const assets = await api(''), current = select.value;
+      if (id !== requestId) return;
       select.replaceChildren(...assets.map(a => new Option(a, a)));
       if (assets.includes(current)) select.value = current;
       if (!assets.length) { data = null; body.replaceChildren(el('p', 'No finished scans stored yet.')); return; }
-      await load();
-    } catch { data = null; body.replaceChildren(el('p', 'Could not load results. Check your API token and refresh.')); }
+      await load(id);
+    } catch { if (id !== requestId) return; data = null; body.replaceChildren(el('p', 'Could not load results. Check your API token and refresh.')); }
   }
-  async function load() {
+  async function load(id) {
     const wanted = select.value, next = await api('/' + encodeURIComponent(wanted) + '/summary');
-    if (wanted !== select.value) return;
+    if (id !== requestId || wanted !== select.value) return;
     data = next; section = level = ''; page = 0; render();
   }
   const matches = () => data.rows.filter(r => (!section || r.section === section) && (!level || r.level === level)
@@ -139,17 +145,20 @@
   }
   function save(format) {
     if (!data) return;
-    const keys = ['section', 'host', 'item', 'detail', 'level'], rows = matches();
+    const keys = ['section', 'host', 'item', 'detail', 'level'];
+    const rows = matches().map(row => Object.fromEntries(keys.map(k =>
+      [k, SavedResults.cleanExportField(row[k], k)])));
     const cell = v => '"' + (/^\s*[=+\-@]/.test(v) ? "'" : '') + String(v).replaceAll('"', '""') + '"';
     const text = format === 'json' ? JSON.stringify(rows, null, 2)
       : [keys.join(','), ...rows.map(r => keys.map(k => cell(r[k])).join(','))].join('\r\n');
-    const a = el('a'); a.href = URL.createObjectURL(new Blob([text]));
+    const a = el('a'); a.href = URL.createObjectURL(new Blob([text], { type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' }));
     a.download = 'asset-results.' + format; a.click(); URL.revokeObjectURL(a.href);
   }
-  select.onchange = () => load().catch(loadAssets);
+  select.onchange = () => loadAssets(false);
   search.oninput = () => { if (data) { page = 0; render(); search.focus(); } };
   new MutationObserver(() => {
     const hidden = history.classList.contains('hidden');
+    if (hidden) requestId++;
     if (root.classList.contains('hidden') && !hidden) loadAssets();
     root.classList.toggle('hidden', hidden);
   }).observe(history, { attributes: true, attributeFilter: ['class'] });

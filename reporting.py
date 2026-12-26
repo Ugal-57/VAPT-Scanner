@@ -68,7 +68,7 @@ def check_capacity(db):
         raise ArchiveFull
 
 
-def ingest(record):
+def normalize(record):
     if not isinstance(record, dict) or set(record) - {
             "id", "name", "date", "scope", "assets", "findings"}:
         raise ValueError
@@ -87,6 +87,11 @@ def ingest(record):
         if item["id"] in seen:
             raise ValueError
         seen.add(item["id"])
+    return doc
+
+
+def ingest(record):
+    doc = normalize(record)
     with closing(database()) as db, db:
         db.execute("INSERT INTO assessments VALUES (?,?)", (doc["id"], json.dumps(doc)))
         check_capacity(db)
@@ -109,20 +114,45 @@ def unavailable(_):
     return jsonify(error="Storage unavailable"), 503
 
 
+def read_revision(raw):
+    snapshot = json.loads(raw)
+    if not isinstance(snapshot, dict) or snapshot.keys() != META | {"updated"}:
+        raise ValueError
+    validate({k: snapshot[k] for k in META})
+    datetime.fromisoformat(snapshot["updated"])
+    return snapshot
+
+
 @reporting.get("")
 def records():
     with closing(database()) as db:
         db.execute("BEGIN")
-        docs = {key: json.loads(raw) for key, raw in db.execute("SELECT * FROM assessments")}
-        items = {}
-        for key, doc in docs.items():
+        docs, items = {}, {}
+        invalid = 0
+        for key, raw in db.execute("SELECT id, document FROM assessments ORDER BY id"):
+            try:
+                doc = normalize(json.loads(raw))
+                if doc["id"] != key:
+                    raise ValueError
+            except (TypeError, ValueError, RecursionError):
+                invalid += 1
+                continue
+            docs[key] = doc
             for item in doc["findings"]:
                 items[key, item["id"]] = item
         for aid, fid, revision, raw in db.execute("""
                 SELECT aid, fid, max(revision), snapshot
                 FROM changes_log GROUP BY aid, fid"""):
-            items[aid, fid].update(json.loads(raw), revision=revision)
-    return jsonify(records=list(docs.values()), statuses=STATES, levels=LEVELS)
+            try:
+                if type(revision) is not int or revision < 1:
+                    raise ValueError
+                items[aid, fid].update(read_revision(raw), revision=revision)
+            except (ValueError, TypeError, KeyError, RecursionError):
+                invalid += 1
+                if (aid, fid) in items:
+                    items[aid, fid]["status"] = "Unverified"
+    return jsonify(records=list(docs.values()), statuses=STATES, levels=LEVELS,
+                   invalid_records=invalid)
 
 
 @reporting.route("/<aid>/<fid>", methods=["GET", "PUT"])
@@ -132,7 +162,10 @@ def remediation(aid, fid):
         if request.method == "GET":
             rows = db.execute("""SELECT snapshot FROM changes_log
                 WHERE aid=? AND fid=? ORDER BY revision DESC LIMIT 100""", pair)
-            return jsonify([json.loads(row[0]) for row in rows])
+            try:
+                return jsonify([read_revision(row[0]) for row in rows])
+            except (TypeError, ValueError, RecursionError):
+                return jsonify(error="Stored revision is unreadable"), 503
         if not request.content_length or request.content_length > 64000:
             return jsonify(error="Invalid size"), 400
         data = request.get_json(silent=True)
@@ -147,7 +180,11 @@ def remediation(aid, fid):
             return jsonify(error="Invalid metadata"), 400
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT document FROM assessments WHERE id=?", (aid,)).fetchone()
-        if not row or not any(f["id"] == fid for f in json.loads(row[0])["findings"]):
+        try:
+            doc = normalize(json.loads(row[0])) if row else None
+        except (TypeError, ValueError, RecursionError):
+            return jsonify(error="Stored assessment is unreadable"), 503
+        if not doc or doc["id"] != aid or not any(f["id"] == fid for f in doc["findings"]):
             return jsonify(error="Unknown finding"), 404
         current = db.execute("""SELECT max(revision) FROM changes_log
                               WHERE aid=? AND fid=?""", pair).fetchone()[0] or 0

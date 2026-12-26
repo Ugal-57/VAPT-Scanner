@@ -79,3 +79,54 @@ def test_capacity_rolls_back(client, monkeypatch):
     assert client.put(PAIR, headers=AUTH, json=EDIT).status_code == 413
     assert len(client.get(BASE, headers=AUTH).json["records"]) == 1
     assert client.get(PAIR, headers=AUTH).json == []
+
+
+def test_history_isolates_invalid_records(client, tmp_path):
+    ingest({"id": "Good", "findings": [{"id": "F", "title": "Ω <sample>"}]})
+    with sqlite3.connect(tmp_path / "test.sqlite") as db:
+        db.executemany("INSERT INTO assessments VALUES (?,?)", [
+            ("invalid", "{"), ("array", "[]"), ("older", '{"id":"older"}')])
+        db.execute("INSERT INTO changes_log VALUES ('absent','F',1,'{}')")
+    response = client.get(BASE, headers=AUTH)
+    assert response.status_code == 200
+    records = {doc["id"]: doc for doc in response.json["records"]}
+    assert records["older"]["findings"] == []
+    assert records["Good"]["findings"][0]["title"] == "Ω <sample>"
+    assert response.json["invalid_records"] == 3
+
+
+def test_restart_reads_committed_revision(client):
+    from datetime import datetime, timedelta
+    from flask import Flask
+    from reporting import reporting
+
+    ingest({"id": "A", "findings": [{"id": "F"}]})
+    updated = client.put(PAIR, headers=AUTH, json=EDIT).json["updated"]
+    assert datetime.fromisoformat(updated).utcoffset() == timedelta(0)
+    restarted = Flask("restart_fixture")
+    restarted.register_blueprint(reporting)
+    record = restarted.test_client().get(BASE).json["records"][0]["findings"][0]
+    assert (record["revision"], record["updated"], record["status"]) == (1, updated, "Resolved")
+
+
+def test_inaccessible_archive_returns_private_error(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("HISTORY_DB", str(tmp_path))
+    response = client.get(BASE, headers=AUTH)
+    assert response.status_code == 503
+    assert response.json == {"error": "Storage unavailable"}
+
+
+@pytest.mark.parametrize("path", ["/api/assets", "/api/assets/example.test/summary"])
+def test_asset_guard(client, path):
+    assert client.get(path).status_code == 401
+
+
+def test_corrupt_revision_never_displays_source_as_current(client, tmp_path):
+    ingest({"id": "A", "findings": [{"id": "F", "status": "Resolved"}]})
+    with sqlite3.connect(tmp_path / "test.sqlite") as db:
+        db.execute("INSERT INTO changes_log VALUES ('A','F',1,'{')")
+    archive = client.get(BASE, headers=AUTH).json
+    assert archive["invalid_records"] == 1
+    assert archive["records"][0]["findings"][0]["status"] == "Unverified"
+    assert client.get(PAIR, headers=AUTH).status_code == 503
+    assert client.put(PAIR, headers=AUTH, json=EDIT).status_code == 409

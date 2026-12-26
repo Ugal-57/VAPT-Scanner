@@ -81,23 +81,26 @@ const SavedResults = {
 
 // Never serialize the job or result envelope. Only normalized display fields
 // are public. Omit URL credentials, query strings and fragments in both formats.
+SavedResults.cleanExportField = function(value, key) {
+  if (typeof value !== 'string') return value ?? null;
+  const token = globalThis.sessionStorage?.getItem('vapt_api_token');
+  if (token && value.includes(token)) return '[redacted]';
+  if (/^(url|redirect)$/.test(key)) {
+    value = value.split(/[?#]/,1)[0];
+    if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !SavedResults.link(value)) return '[redacted]';
+  }
+  if (/(?:bearer\s|authorization:|(?:token|password|secret|api[_-]?key)\s*[:=]|file:|(?:^|\s)[a-z]:[\\/]|\\\\|(?:^|\s)\/(?:private|data|home|root|tmp|etc|app|var|opt|usr|Users|srv|mnt)\/|\/\/[^/\s]+@)/i.test(value)) return '[redacted]';
+  return value;
+};
+
 SavedResults.serialize = function(job, rows, scope, format) {
   if (typeof job.id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(job.id) || !this.terminal.includes(job.status)
       || !['all','matching','page'].includes(scope) || !['json','csv'].includes(format)) throw Error();
   const fields = ['url','code','length','words','lines','content_type','redirect','host','timestamp'];
-  function clean(value, key) {
-    if (typeof value !== 'string') return value ?? null;
-    if (/^(url|redirect)$/.test(key)) {
-      value = value.split(/[?#]/,1)[0];
-      if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !SavedResults.link(value)) return '[redacted]';
-    }
-    if (/(?:bearer\s|authorization:|(?:token|password|secret|api[_-]?key)\s*[:=]|file:|(?:^|\s)[a-z]:[\\/]|\\\\|(?:^|\s)\/(?:private|data|home|root|tmp|etc|app|var|opt|usr|Users|srv|mnt)\/|\/\/[^/\s]+@)/i.test(value)) return '[redacted]';
-    return value;
-  }
   const date = value => typeof value === 'string' && /^\d{4}-\d\d-\d\d[T ][\d:.+Z-]+$/.test(value) ? value : null;
   const meta = {job_id:job.id,status:job.status,created_at:date(job.created_at),finished_at:date(job.finished_at),scope,count:rows.length};
   const name = ['report',job.id,job.status,scope,rows.length].join('-') + '.' + format;
-  const records = rows.map(r => Object.fromEntries(fields.map(k => [k,clean(r[k],k)])));
+  const records = rows.map(r => Object.fromEntries(fields.map(k => [k,this.cleanExportField(r[k],k)])));
   if (format === 'json') return {name, data:JSON.stringify({...meta,records}), mime:'application/json'};
   function csv(value) {
     if (typeof value === 'number') return String(value);

@@ -91,10 +91,13 @@
       );
       root.innerHTML = `<div class="hr-line"><div><small>ASSESSMENT ARCHIVE</small><h1>Results &amp; Findings</h1></div><button id="reloadRecords">Refresh</button></div>`;
       $("#reloadRecords").onclick = load;
+      if (data.invalid_records) {
+        root.insertAdjacentHTML("beforeend", '<p role="alert">Some stored records could not be read. Displaying available assessments.</p>');
+      }
       if (!docs.length) {
         root.insertAdjacentHTML(
           "beforeend",
-          "<article>No assessments yet. Import a documented assessment to begin.</article>",
+          data.invalid_records ? "<article>No readable assessments.</article>" : "<article>No assessments yet. Import a documented assessment to begin.</article>",
         );
         return;
       }
@@ -724,7 +727,7 @@ section{break-before:page}em{font-style:normal;border-radius:4px;padding:1mm 2mm
       frame.onload = () => (print.disabled = false);
       frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>Assessment report</title><style>${printStyle}</style></head><body>
  <header>${logo}<p><b>${safe(p.m0)}</b></p><h1>${safe(p.m1 || p.type)}</h1><p>${p.type} · Version ${safe(p.m4)}</p><b>${safe(p.m5)}</b><p>For authorized recipients only. Do not redistribute.</p></header>
- <h2>Document information</h2><p>Prepared by ${safe(p.m2)} · Assessment date ${safe(p.m3 || assessments.at(-1).date)}</p><h2>Table of contents</h2><ol>${[...sections.keys()].map((k) => "<li>" + k + "</li>").join("")}</ol>
+ <h2>Document information</h2><p>Generated (UTC) ${new Date().toISOString().slice(0, 10)} · Prepared by ${safe(p.m2)} · Assessment date ${safe(p.m3 || assessments.at(-1).date)}</p><h2>Table of contents</h2><ol>${[...sections.keys()].map((k) => "<li>" + k + "</li>").join("")}</ol>
  <section>${[...sections].map(([k, v]) => "<h2>" + k + "</h2>" + v).join("")}</section></body></html>`;
       dialog.showModal();
     };
